@@ -1,0 +1,21 @@
+{
+  "_comment": "Per-person salary. Keys under by_year are FISCAL years. A year is a number, an object overriding that year's fringe/tuition rates, or a list of rates each starting on an exact date. Generated from your spreadsheet on first import; edit in the app.",
+  "defaults": {
+    "fringe_rate": {
+      "grad": 0.0,
+      "postdoc": 0.0,
+      "pi": 0.0,
+      "staff": 0.0,
+      "tbh": 0.0
+    },
+    "tuition_rate": {
+      "grad": 0.0,
+      "postdoc": 0.0,
+      "pi": 0.0,
+      "staff": 0.0,
+      "tbh": 0.0
+    }
+  },
+  "_defaults_note": "Your institution's rates, by role. Set these before adding people and every new person starts from the right numbers.",
+  "people": {}
+}

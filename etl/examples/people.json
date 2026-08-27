@@ -1,0 +1,9 @@
+{
+  "_comment": "Who is who. One entry per person, with every string your spreadsheets have ever used for them. Add people in the app; this file is what those edits are written to.",
+  "people": [],
+  "ignore_aliases": [],
+  "not_people": {
+    "aliases": []
+  },
+  "ignore_salary_blocks": []
+}

@@ -1,0 +1,4 @@
+{
+  "_comment": "What-if mode: whether grants you have applied for but not been awarded are counted. Off by default, and deliberately a mode you switch on rather than a default.",
+  "include_pending": false
+}

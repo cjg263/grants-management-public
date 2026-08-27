@@ -1,0 +1,9 @@
+{
+  "_comment": "Which importer checks are reported, and which individual problems you have dismissed.",
+  "report_areas": [
+    "orders",
+    "admin ledger"
+  ],
+  "_report_areas_note": "Only these areas appear on the Data issues tab. Every check still runs; this decides what is worth showing.",
+  "dismissed": []
+}

@@ -1,0 +1,7 @@
+{
+  "_comment": "Expected non-salary spend per person-month, by category. This is what the projection uses for terms that have not happened yet.",
+  "per_person_month": {},
+  "per_year_flat": {},
+  "restricted_to": {},
+  "scope": {}
+}

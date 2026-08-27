@@ -1,0 +1,17 @@
+{
+  "_comment": "Corrections applied after the spreadsheets are parsed, so they survive a re-import. Edit these in the app.",
+  "status_overrides": {},
+  "ignore_grants": [],
+  "ignore_tabs": [],
+  "runway_grants": [],
+  "_runway_grants_note": "The funds the runway headline is drawn from, in order. Several are treated as one pot, so only list money that is genuinely interchangeable. Empty means the largest active dollar grant. Set it on the Runway tab.",
+  "primary_fund": null,
+  "_primary_fund_note": "The older single-value form of runway_grants. Kept in step with it automatically.",
+  "active_periods": {},
+  "extra_grants": [],
+  "travel_not_allowed": [],
+  "grant_tabs": {},
+  "_grant_tabs_note": "If your grants workbook has one tab per grant, map each tab name to that grant's display name and status here, e.g. {\"My Seed Grant\": {\"name\": \"My Seed Grant\", \"status\": \"active\"}}. Empty means no per-grant tabs.",
+  "source_settings": {},
+  "_source_settings_note": "Per-source unit (dollars or person_months), whether a month charged there carries fringe, and its person-month allowance."
+}

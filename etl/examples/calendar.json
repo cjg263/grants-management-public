@@ -1,0 +1,35 @@
+{
+  "_comment": "Your academic and fiscal calendar. Everything that turns a date into a term, or a term into person-months and fiscal years, reads this. Edit it from 'Calendar...' on the People tab.",
+  "terms": [
+    {
+      "name": "Spring",
+      "start": "01-01",
+      "end": "05-14",
+      "months": 4.5
+    },
+    {
+      "name": "Summer",
+      "start": "05-15",
+      "end": "08-14",
+      "months": 3.0,
+      "fy_split": [
+        1.5,
+        1.5
+      ]
+    },
+    {
+      "name": "Fall",
+      "start": "08-15",
+      "end": "12-31",
+      "months": 4.5
+    }
+  ],
+  "_terms_note": "Terms are MM-DD and must tile the calendar year exactly: no gaps, no overlaps, and no term may cross 31 December. `months` is the person-month value of a WHOLE term and is yours to set; partial terms are always prorated by days.",
+  "_fy_split_note": "Only needed on a term that straddles the fiscal-year boundary, to override the day-proportional split.",
+  "fiscal_year": {
+    "start_month": 7,
+    "start_day": 1,
+    "named_for": "end"
+  },
+  "_fiscal_year_note": "named_for is \"end\" when the year is named for the calendar year it finishes in (1 Jul 2026 - 30 Jun 2027 = FY27), or \"start\" for the one it begins in."
+}

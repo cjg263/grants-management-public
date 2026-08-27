@@ -1,0 +1,5 @@
+{
+  "_comment": "Who is paid from what. `assignments` is one entry per person-semester; `spans` is a funding run held over an exact date range. Both are written by the app.",
+  "assignments": [],
+  "spans": []
+}

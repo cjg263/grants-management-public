@@ -1,0 +1,7 @@
+{
+  "_comment": "Names that belong to your lab rather than to the app.",
+  "lab_name": "Lab",
+  "_lab_name_note": "Shown in the title bar and the header. Set it to your lab's name.",
+  "app_title": null,
+  "_app_title_note": "Overrides the header text entirely. Null builds it from lab_name."
+}

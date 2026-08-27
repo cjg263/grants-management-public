@@ -1,0 +1,16 @@
+# The database is derived data, rebuilt from the settings files plus your spreadsheets.
+# Each machine builds its own, outside any syncing folder.
+db/*.db
+*.db-journal
+debug.log
+
+# YOUR DATA. These are the spreadsheets the app reads and the statements from your
+# finance office - they are yours, they are not this project's, and they are the single
+# most likely thing to be committed by accident. Keep this repository private even so.
+data/raw/*.xlsx
+data/raw/*.xlsx.bak
+data/raw/admin/*.xlsx
+
+__pycache__/
+*.pyc
+.DS_Store
