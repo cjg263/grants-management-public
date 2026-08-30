@@ -149,6 +149,10 @@ CREATE TABLE planned_spend (
 CREATE TABLE transactions (
   id           INTEGER PRIMARY KEY,
   order_no     INTEGER,
+  -- The order number as the source wrote it. New Orders numbers its own rows, but a
+  -- vendor's reference ("Q-712692", "8LS45H") is not a number, and `order_no` cannot hold
+  -- one. Kept so a line can still be looked up with the vendor.
+  order_ref    TEXT,
   item         TEXT,
   person_id    INTEGER REFERENCES people(id),
   vendor       TEXT,
@@ -167,11 +171,21 @@ CREATE TABLE transactions (
   cal_year      INTEGER,
   semester     TEXT,
   source       TEXT NOT NULL,       -- which sheet/tab it came from
+  -- Which log the consolidated tab drew a row from - "New Orders", "Twist", "Core
+  -- Facility". `source` says which tab the app read; this says where the sheet got it.
+  origin       TEXT,
+  status       TEXT,                -- the sheet's own: Received | Outstanding | ...
   source_row   INTEGER,
   -- how this row should be treated when summing spend:
   --   canonical     = count it
+  --   encumbrance   = a line that PUTS money on a blanket PO rather than spending it.
+  --                   Counting it as well as the orders drawn against that PO would be
+  --                   the same money twice, so it is left out of every spend total and
+  --                   read only by the PO arithmetic, which needs the ceiling.
   --   mirror        = exact duplicate of a canonical row in the other workbook; never count
-  --   vendor_detail = vendor-tab line whose overlap with the main order log is UNVERIFIED
+  --   vendor_detail = no longer produced. The per-vendor tabs used to be imported beside
+  --                   the main order log with their overlap unverified; the sheet now
+  --                   consolidates both into `All Orders`, which is read instead.
   ledger_role  TEXT NOT NULL DEFAULT 'canonical'
 );
 CREATE INDEX idx_tx_grant ON transactions(grant_id);

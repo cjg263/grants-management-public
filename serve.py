@@ -195,22 +195,20 @@ def po_outstanding_rows():
         SELECT b.grant_code,
                COALESCE(b.limit_override, (
                    SELECT COALESCE(SUM(t.total),0) FROM transactions t
-                    WHERE t.po_number = b.po_number AND t.ledger_role IN {PO_LEDGER}
-                      AND t.category = ?)) AS base,
+                    WHERE t.po_number = b.po_number AND t.ledger_role = ?)) AS base,
                (SELECT COALESCE(SUM(i.amount),0) FROM po_increases i
                  WHERE i.po_number = b.po_number) AS added,
                COALESCE(b.charged_override, (
                    SELECT COALESCE(SUM(t.total),0) FROM transactions t
-                    WHERE t.po_number = b.po_number AND t.ledger_role IN {PO_LEDGER}
-                      AND (t.category IS NULL OR t.category <> ?))) AS charged,
+                    WHERE t.po_number = b.po_number AND t.ledger_role IN {PO_LEDGER})) AS charged,
                COALESCE(b.category, (
                    SELECT t.category FROM transactions t
                     WHERE t.po_number = b.po_number AND t.ledger_role IN {PO_LEDGER}
-                      AND t.category IS NOT NULL AND t.category <> ?
+                      AND t.category IS NOT NULL
                     GROUP BY t.category ORDER BY SUM(t.total) DESC LIMIT 1)) AS category
           FROM blanket_pos b
          WHERE b.status = 'open' AND b.grant_code IS NOT NULL AND TRIM(b.grant_code) <> ''
-        """, (PO_CATEGORY, PO_CATEGORY, PO_CATEGORY)):
+        """, (PO_ROLE_ENC,)):
         left = round((p["base"] or 0) + (p["added"] or 0) - (p["charged"] or 0), 2)
         if left > 0:
             out.append({"grant_code": p["grant_code"], "category": p["category"], "left": left})
@@ -1455,7 +1453,8 @@ def _same_vendor(supplier, vendor, want, table):
 # PO_LEDGER is which ledgers count - `mirror` is the grants workbook's own copy of the
 # same spending and including it would count every draw twice.
 PO_CATEGORY = "Purchase Order"
-PO_LEDGER = "('canonical','vendor_detail')"
+PO_LEDGER = "('canonical')"          # what counts as spend, and as a draw on a PO
+PO_ROLE_ENC = "encumbrance"          # a line that puts money ON a PO; never spend
 
 
 def api_pos():
@@ -1503,25 +1502,23 @@ def api_pos():
         vendor = po["vendor"] or log.get("vendor")
         fund = po["grant_code"] or (log.get("fund") or None)
 
-        # The encumbrance: `Purchase Order` lines only. Before the order log carried a
-        # category this had to take every line on the number, which happened to be right
-        # only because the draws sat on vendor tabs the query did not reach.
-        topups = rows(f"""SELECT t.order_no, t.item, t.date_ordered, ROUND(t.total,2) amount,
+        # The encumbrance: the lines that put money ON the PO. The importer gives them
+        # their own ledger role precisely so they can be read here and nowhere else.
+        topups = rows("""SELECT t.order_no, t.item, t.date_ordered, ROUND(t.total,2) amount,
                                 COALESCE(g.code,'') fund
                          FROM transactions t LEFT JOIN grants g ON g.id = t.grant_id
-                         WHERE t.po_number = ? AND t.ledger_role IN {PO_LEDGER}
-                           AND t.category = '{PO_CATEGORY}'
-                         ORDER BY t.date_ordered""", (num,))
+                         WHERE t.po_number = ? AND t.ledger_role = ?
+                         ORDER BY t.date_ordered""", (num, PO_ROLE_ENC))
         from_log = round(sum(x["amount"] or 0 for x in topups), 2)
 
         # What has been drawn against it: every other line carrying the number. New Orders
         # and the vendor tabs both reach here; `mirror` is the grants workbook's separate
         # ledger and would count the same spending twice.
         draws = rows(f"""SELECT t.order_no, t.item, t.vendor, t.date_ordered,
-                                ROUND(t.total,2) amount, COALESCE(g.code,'') fund, t.source
+                                ROUND(t.total,2) amount, COALESCE(g.code,'') fund,
+                                COALESCE(t.origin, t.source) source
                          FROM transactions t LEFT JOIN grants g ON g.id = t.grant_id
                          WHERE t.po_number = ? AND t.ledger_role IN {PO_LEDGER}
-                           AND (t.category IS NULL OR t.category <> '{PO_CATEGORY}')
                          ORDER BY t.date_ordered""", (num,))
         charged_log = round(sum(x["amount"] or 0 for x in draws), 2)
 
@@ -1586,8 +1583,8 @@ def api_pos():
                 ((c["category"], c["amt"]) for c in rows(
                     f"""SELECT t.category category, SUM(t.total) amt FROM transactions t
                         WHERE t.po_number=? AND t.ledger_role IN {PO_LEDGER}
-                          AND t.category IS NOT NULL AND t.category <> ?
-                        GROUP BY t.category""", (num, PO_CATEGORY))),
+                          AND t.category IS NOT NULL
+                        GROUP BY t.category""", (num,))),
                 key=lambda x: x[1], default=(None, 0))[0]),
             "authorised": round(authorised or 0, 2),
             "authorised_from_log": from_log,
@@ -2093,20 +2090,13 @@ def api_analysis(basis="fiscal", year=None, grant="all"):
     # category - it is money set aside to be spent later, against no budget of its own.
     # Left in, it stood as a `Purchase Order` row with a budget of zero and pulled the
     # total up with it. What it pays for is counted as it is actually drawn.
-    # ...which is the second half of the same change. The draws against a blanket PO sit
-    # on the vendor tabs, because that is where the vendor itemises them, so dropping the
-    # encumbrance without picking them up would delete that spending from this tab rather
-    # than move it. They come in under their own categories - DNA synthesis, sequencing -
-    # which is where the budget for them lives. Only lines carrying a declared PO number
-    # are taken; the rest of the vendor tabs stay out, as `analysis_sources` says.
-    for r in rows(f"""SELECT t.category cat, t.date_ordered dt, COALESCE(t.total,0) amt,
+    # ...and what a PO pays for arrives here on its own, because the consolidated order
+    # log carries the vendor's line items beside everything else. This used to have to
+    # reach past `analysis_sources` into the vendor tabs to find them.
+    for r in rows("""SELECT t.category cat, t.date_ordered dt, COALESCE(t.total,0) amt,
                             COALESCE(g.code,'(unassigned)') code
                      FROM transactions t LEFT JOIN grants g ON g.id=t.grant_id
-                     WHERE (t.category IS NULL OR t.category <> ?)
-                       AND ( (t.ledger_role='canonical'{src_sql})
-                             OR (t.ledger_role='vendor_detail' AND t.po_number IN
-                                 (SELECT po_number FROM blanket_pos)) )""",
-                  [PO_CATEGORY] + src_args):
+                     WHERE t.ledger_role='canonical'""" + src_sql, src_args):
         yr = year_of_date(r["dt"])
         if yr is None:
             continue

@@ -30,25 +30,6 @@ def SEM_BOUNDS():
 def SEM_MONTHS():
     return {t["name"]: t["months"] for t in SPAN.terms()}
 
-# Vendor tabs label rows with their own product types ("Primers", "Sanger", "gBlock").
-# Those are not budget categories - map each vendor onto the category the lab budgets in,
-# and keep the vendor's own label in transactions.vendor_category.
-# A blanket PO has two sides in the order log, told apart by category: lines in
-# PO_CATEGORY put money ON the PO, every other line carrying the number draws it down.
-# serve.py:api_pos splits it the same way; the two must agree or the app and the issue
-# list would disagree about the same PO.
-PO_CATEGORY = "Purchase Order"
-PO_LEDGER = "('canonical','vendor_detail')"
-
-VENDOR_CATEGORY = {
-    "Twist Orders": "DNA Synthesis",
-    "IDT Orders": "DNA Synthesis",
-    "Addgene Orders": "Consumables",
-    "Plasmidsaurus Orders": "Sequencing",
-    "GenewizAzenta Orders": "Sequencing",
-    "Quintara Orders": "Sequencing",
-    "GARP Orders": "Core Facilities & External Services",
-}
 
 # Categories that appear as column headers on the per-grant tabs.
 CATEGORY_KIND = {
@@ -330,20 +311,25 @@ def make_starter_orders(path, overwrite=False):
                   f"({len(ORDER_COLUMNS)} columns)")
 
 
-class _EmptySheet:
-    """Stands in for a worksheet that is not there.
+# A blanket PO has two sides in the order log, told apart by category: lines in
+# PO_CATEGORY put money ON the PO, every other line carrying the number draws it down.
+# serve.py:api_pos splits it the same way; the two must agree or the app and the issue
+# list would disagree about the same PO.
+PO_CATEGORY = "Purchase Order"
+PO_LEDGER = "('canonical')"          # what counts as spend, and as a draw on a PO
+PO_ROLE_ENC = "encumbrance"          # a line that puts money ON a PO; never spend
 
-    A missing tab is not an error - a lab may not use core facilities at all, and a fresh
-    clone has no workbooks yet. Reporting zero rows is the honest answer and keeps the
-    caller free of a guard on every access.
-    """
-    max_row = 1
-    max_column = 1
-
-    def cell(self, *_a, **_k):
-        class _C:
-            value = None
-        return _C()
+# source name in `All Orders` -> (its own tab, name column, price column). The tabs are
+# NOT imported - every line on them is already in the consolidated log. This is only so
+# check_all_orders can compare the two and notice when the consolidation has gone stale.
+VENDOR_TABS = {
+    "Plasmidsaurus": ("Plasmidsaurus Orders", "Name", "Price"),
+    "Twist": ("Twist Orders", "Item", "Price"),
+    "IDT": ("IDT Orders", "Item(s)", "Price"),
+    "Genewiz": ("GenewizAzenta Orders", "Order Name", "Price"),
+    "Quintara": ("Quintara Orders", "Order Name", "Price"),
+    "Addgene": ("Addgene Orders", "Item", "Price"),
+}
 
 
 class Loader:
@@ -764,9 +750,8 @@ class Loader:
             num, vendor, code, expires, status, lim = r
             if lim is None:
                 lim = self.cx.execute(
-                    f"SELECT COALESCE(SUM(total),0) FROM transactions WHERE po_number=? "
-                    f"AND ledger_role IN {PO_LEDGER} AND category = ?",
-                    (num, PO_CATEGORY)).fetchone()[0]
+                    "SELECT COALESCE(SUM(total),0) FROM transactions WHERE po_number=? "
+                    "AND ledger_role = ?", (num, PO_ROLE_ENC)).fetchone()[0]
             # money added by hand sits on top of the base ceiling, whichever it came from
             added = self.cx.execute(
                 "SELECT COALESCE(SUM(amount),0) FROM po_increases WHERE po_number=?",
@@ -778,8 +763,7 @@ class Loader:
                            f"added to it, so nothing can be drawn down against it")
             drawn = self.cx.execute(
                 f"SELECT COALESCE(SUM(total),0) FROM transactions WHERE po_number=? "
-                f"AND ledger_role IN {PO_LEDGER} AND (category IS NULL OR category <> ?)",
-                (num, PO_CATEGORY)).fetchone()[0]
+                f"AND ledger_role IN {PO_LEDGER}", (num,)).fetchone()[0]
             ceiling = (lim or 0) + (added or 0)
             if ceiling and drawn > ceiling + 0.005:
                 self.issue("warning", "purchase orders", num,
@@ -1500,53 +1484,116 @@ class Loader:
                  self.category(txt(g(r, "Category"))), self.grant(code), iso, rcv,
                  txt(g(r, "PO#") or g(r, "PO #")), y, sem, source, r, ledger_role))
 
-    def load_vendor_tab(self, wb, tab, name_col, price_col, member_col=None):
-        """Vendor-specific order tabs. These have NO project number column."""
+    def load_all_orders(self, wb, tab="All Orders"):
+        """The consolidated order log: every order the lab has placed, once each.
+
+        The Orders workbook keeps a tab per vendor as well as its own New Orders log, and
+        the same purchase appears on both - which is why this importer used to read the
+        vendor tabs as `vendor_detail`, counted nowhere, their overlap with New Orders
+        unverified. The sheet now consolidates all of it into `All Orders`: one row per
+        order, carrying the vendor tabs' line-item detail AND the project number that only
+        New Orders used to have. So this is the only order log the app reads. Loading the
+        tabs it is built from as well would count every order twice.
+
+        The one thing to know about it: it is a REFRESHED COPY of those tabs, not a live
+        formula, so it can lag them. `check_all_orders` compares the two and says so.
+        """
+        if tab not in wb.sheetnames:
+            self.issue("error", "orders", tab,
+                       "the consolidated order tab is missing, so no orders were loaded")
+            return 0
         ws = wb[tab]
         hdr = {txt(c.value): i + 1 for i, c in enumerate(ws[1]) if txt(c.value)}
-        if "Project Number" not in hdr:
-            self.issue("error", "attribution", tab,
-                       "tab has no Project Number column - this spending cannot be attributed to a grant")
+        if not all(k in hdr for k in ("Item", "Total")):
+            self.issue("error", "orders", tab, f"unexpected header: {list(hdr)}")
+            return 0
+        g = lambda row, key: ws.cell(row, hdr[key]).value if key in hdr else None
         n = 0
         for r in range(2, ws.max_row + 1):
-            nm = txt(ws.cell(r, hdr.get(name_col, 0)).value) if name_col in hdr else None
-            raw_price = ws.cell(r, hdr[price_col]).value if price_col in hdr else None
-            price = num(raw_price)
-            if not nm and not price:
+            item = txt(g(r, "Item"))
+            raw_total = g(r, "Total")
+            if not item and txt(raw_total) is None:
                 continue
-            # A line with no price is imported anyway - it happened, and dropping it would
-            # lose the order as well as the money - but it counts as $0 until the vendor
-            # invoices it. Say so, or the money is just quietly absent from every total.
-            if nm and txt(raw_price) is None:
-                self.issue("warning", "orders", f"{tab}!row{r}",
-                           f"{nm!r} has no price, so it counts as $0 - fill it in once the "
-                           f"vendor has invoiced it")
-            iso, derr = (as_date(ws.cell(r, hdr["Date Ordered"]).value)
-                         if "Date Ordered" in hdr else (None, None))
+            iso, derr = as_date(g(r, "Date Ordered"))
             if derr:
                 self.issue(derr[0], "orders", f"{tab}!row{r}", derr[1])
-            elif not iso and nm and "Date Ordered" in hdr:
-                # every year-scoped view drops it: it cannot be put in a year it has no date
-                # for. Only worth saying when the tab HAS the column - a tab without one is
-                # a different problem, and one warning per row would bury it.
+            elif not iso:
                 self.issue("warning", "orders", f"{tab}!row{r}",
-                           f"{nm!r} has no order date, so it is left out of the Analysis tab "
-                           f"and of anything else counted by year")
-            y, _ = clean_year(ws.cell(r, hdr["Year"]).value if "Year" in hdr else None, iso)
-            pid, _ = self.person(ws.cell(r, hdr[member_col]).value) if member_col and member_col in hdr else (None, None)
-            code = txt(ws.cell(r, hdr["Project Number"]).value) if "Project Number" in hdr else None
-            vcat = txt(ws.cell(r, hdr["Category"]).value) if "Category" in hdr else None
+                           f"{item!r} has no order date, so it is left out of anything "
+                           f"counted by year")
+            if item and txt(raw_total) is None:
+                self.issue("warning", "orders", f"{tab}!row{r}",
+                           f"{item!r} has no price, so it counts as $0 - fill it in once "
+                           f"the vendor has invoiced it")
+            rcv, _ = as_date(g(r, "Date Received"))
+            y, _ = clean_year(None, iso)
+            code = txt(g(r, "Fund"))
+            if code and code.upper() == "CANCELLED":
+                self.issue("info", "orders", f"{tab}!row{r}", "fund is 'CANCELLED'")
+            pid, _ = self.person(g(r, "Requestor"))
+            ref = txt(g(r, "Order #"))
+            try:
+                order_no = int(float(ref)) if ref is not None else None
+            except (TypeError, ValueError):
+                order_no = None          # a vendor reference, not a number; kept in order_ref
             self.cx.execute("""INSERT INTO transactions
-                (order_no,item,person_id,vendor,total,category,vendor_category,grant_id,date_ordered,po_number,
-                 cal_year,semester,source,source_row,ledger_role)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (int(num(ws.cell(r, hdr["Order #"]).value)) or None if "Order #" in hdr else None,
-                 nm, pid, tab.replace(" Orders", ""), price,
-                 self.category(VENDOR_CATEGORY.get(tab, "Other")), vcat,
-                 self.grant(code), iso, txt(ws.cell(r, hdr["PO #"]).value) if "PO #" in hdr else None,
-                 y, semester_of(iso), tab, r, "vendor_detail"))
+                (order_no,order_ref,item,person_id,vendor,link,total,category,grant_id,
+                 date_ordered,date_received,po_number,cal_year,semester,source,origin,status,
+                 source_row,ledger_role)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (order_no, ref, item, pid, txt(g(r, "Vendor")), txt(g(r, "Link")),
+                 num(raw_total), self.category(txt(g(r, "Category"))), self.grant(code),
+                 iso, rcv, txt(g(r, "PO#") or g(r, "PO #")), y, semester_of(iso),
+                 tab, txt(g(r, "Source")), txt(g(r, "Status")), r,
+                 # Raising a PO is not spending. Counting the ceiling as well as the
+                 # orders drawn against it would be the same money twice.
+                 PO_ROLE_ENC if txt(g(r, "Category")) == PO_CATEGORY else "canonical"))
             n += 1
+        self.cx.commit()
+        self.issue("info", "orders", tab, f"{n} order line(s) read from the consolidated log")
         return n
+
+    def check_all_orders(self, wb, tab="All Orders"):
+        """Warn when the consolidated tab has drifted from the tabs it is built from.
+
+        `All Orders` is refreshed rather than computed live, so an edit to a vendor tab
+        reaches it only on the next refresh. Until then the app counts the older figure.
+        Nothing can fix that from here, but it can be said out loud instead of quietly
+        producing a total that is a few dollars short.
+        """
+        if tab not in wb.sheetnames:
+            return
+        ws = wb[tab]
+        hdr = {txt(c.value): i + 1 for i, c in enumerate(ws[1]) if txt(c.value)}
+        if "Source" not in hdr or "Total" not in hdr:
+            return
+        claim = {}
+        for r in range(2, ws.max_row + 1):
+            src = txt(ws.cell(r, hdr["Source"]).value)
+            if not src:
+                continue
+            c, a = claim.get(src, (0, 0.0))
+            claim[src] = (c + 1, a + num(ws.cell(r, hdr["Total"]).value))
+        for src, (vtab, name_col, price_col) in VENDOR_TABS.items():
+            if vtab not in wb.sheetnames:
+                continue
+            vs = wb[vtab]
+            vh = {txt(c.value): i + 1 for i, c in enumerate(vs[1]) if txt(c.value)}
+            cnt, amt = 0, 0.0
+            for r in range(2, vs.max_row + 1):
+                nm = txt(vs.cell(r, vh[name_col]).value) if name_col in vh else None
+                pv = vs.cell(r, vh[price_col]).value if price_col in vh else None
+                if not nm and txt(pv) is None:
+                    continue
+                cnt += 1
+                amt += num(pv)
+            got_n, got_a = claim.get(src, (0, 0.0))
+            if cnt != got_n or abs(amt - got_a) > 0.005:
+                self.issue("warning", "orders", tab,
+                           f"the {vtab!r} tab holds {cnt} line(s) worth ${amt:,.2f}, but "
+                           f"`{tab}` carries {got_n} worth ${got_a:,.2f} for it - the "
+                           f"consolidated tab has not caught up, and the app is counting "
+                           f"its figure. Refresh it in the sheet.")
 
     def load_travel(self, wb, override_path=None):
         """The sheet's Travel & Lab Events tab. A row may be corrected or hidden from the
@@ -2810,7 +2857,9 @@ def main():
     if gwb is not None:
         L.load_transactions(gwb, "General Expenses", "General Expenses", ledger_role="mirror")
     if owb is not None:
-        L.load_transactions(owb, "New Orders", "New Orders")
+        # One consolidated log, not New Orders plus a tab per vendor. See load_all_orders.
+        L.load_all_orders(owb)
+        L.check_all_orders(owb)
     if gwb is not None:
         L.load_travel(gwb, os.path.join(ROOT, "etl/travel.json"))
     L.load_travel_extra(os.path.join(ROOT, "etl/travel.json"))
@@ -2825,42 +2874,9 @@ def main():
         L.load_effort(gwb, clear_assignments=_clear)
         L.load_summer_salary(gwb, clear_assignments=_clear)
 
-    for tab, nm, pr, mem in [
-        ("Plasmidsaurus Orders", "Name", "Price", None),
-        ("Twist Orders", "Item", "Price", None),
-        ("IDT Orders", "Item(s)", "Price", "Lab Member"),
-        ("GenewizAzenta Orders", "Order Name", "Price", "Lab Member"),
-        ("Quintara Orders", "Order Name", "Price", "Lab Member"),
-        ("GARP Orders", "Order Name", "Price", "Lab Member"),
-        ("Addgene Orders", "Item", "Price", None),
-    ]:
-        if owb is not None and tab in owb.sheetnames:
-            L.load_vendor_tab(owb, tab, nm, pr, mem)
-    # core facilities has a project number, load via its own shape
-    # The core-facilities tab is named after this lab's own facilities, so its name is a
-    # setting rather than something the importer knows. Absent, or absent from the
-    # workbook, simply means no core-facility charges to read.
-    cf_tab = ((json.load(open(os.path.join(ROOT, "etl/sources.json")))
-               if os.path.exists(os.path.join(ROOT, "etl/sources.json")) else {})
-              .get("core_facilities_tab"))
-    ws = owb[cf_tab] if (owb is not None and cf_tab and cf_tab in owb.sheetnames) else None
-    cf_source = cf_tab or "Core Facilities"
-    if ws is None:
-        ws = _EmptySheet()
-    for r in range(2, ws.max_row + 1):
-        inst = txt(ws.cell(r, 3).value)
-        if not inst:
-            continue
-        iso, _ = as_date(ws.cell(r, 6).value)
-        pid, _ = L.person(ws.cell(r, 2).value)
-        y, _ = clean_year(ws.cell(r, 7).value, iso)
-        L.cx.execute("""INSERT INTO transactions
-            (order_no,item,person_id,vendor,total,category,grant_id,date_ordered,cal_year,semester,source,source_row)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (int(num(ws.cell(r, 1).value)) or None, inst, pid, "Core Facility",
-             num(ws.cell(r, 4).value), L.category("Core Facilities & External Services"),
-             L.grant(txt(ws.cell(r, 5).value)), iso, y, semester_of(iso),
-             cf_source, r))
+    # The per-vendor tabs and the core-facilities tab are NOT loaded: every line on them
+    # is already in `All Orders`, and reading both would count each order twice. The
+    # vendor tabs are still opened by check_all_orders, to compare totals and nothing else.
 
     # the administration's own ledger, for comparison only - never counted anywhere
     L.load_admin_statements(os.path.join(ROOT, "data/raw/admin"),
@@ -2891,7 +2907,7 @@ def main():
     print(f"  award periods    {q('SELECT COUNT(*) FROM grant_years')}")
     print(f"  people           {q('SELECT COUNT(*) FROM people')}")
     print(f"  transactions     {q('SELECT COUNT(*) FROM transactions')} rows")
-    for role in ("canonical", "mirror", "vendor_detail"):
+    for role in ("canonical", "encumbrance", "mirror"):
         print(f"     {role:14} {q(f'SELECT COUNT(*) FROM transactions WHERE ledger_role={role!r}'):>5} rows  "
               f"${q(f'SELECT COALESCE(SUM(total),0) FROM transactions WHERE ledger_role={role!r}'):>12,.2f}")
     print(f"  travel records   {q('SELECT COUNT(*) FROM travel')}"
