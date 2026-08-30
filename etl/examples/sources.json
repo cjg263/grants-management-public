@@ -2,9 +2,9 @@
   "_comment": "Which Google Sheet each snapshot comes from. Set this from 'Sheets...' in the app rather than by hand - it checks the link before saving it. A link-shared sheet id is effectively a password to that sheet: keep this repository PRIVATE.",
   "sources": [],
   "analysis_sources": [
-    "New Orders"
+    "All Orders"
   ],
   "core_facilities_tab": null,
-  "_core_facilities_note": "The tab in your orders workbook holding core-facility charges, if you have one - it is named after your own facilities, so the importer reads it from here.",
-  "_analysis_comment": "Used only by the Analysis tab: which order tabs its spending figures come from."
+  "_core_facilities_note": "No longer used for loading: core-facility charges arrive inside the consolidated order log like every other order, and the Analysis tab picks them out by category. Kept so an older settings file does not lose the name of your facilities tab.",
+  "_analysis_comment": "Used only by the Analysis tab: which order tabs its spending figures come from. The app reads one consolidated order log, so this normally names just it - it is here to keep the Equipment register, which is canonical spend too, out of this one tab."
 }

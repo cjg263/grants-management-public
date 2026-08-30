@@ -2076,10 +2076,19 @@ def api_analysis(basis="fiscal", year=None, grant="all"):
             months_done[yr] = months_done.get(yr, 0) + share * elapsed_frac(lo, hi)
 
     # ---- real charges: category x year x grant
-    # This tab counts spend only from the tabs listed in analysis_sources - the day-to-day
-    # order log plus core-facility charges. Everything else in the app (runway, grant pages,
-    # the supplies budget) still counts the whole canonical ledger, capital purchases and all.
+    # This tab counts spend only from the tabs listed in analysis_sources - which is now
+    # just the consolidated order log. Everything else in the app (runway, grant pages, the
+    # supplies budget) still counts the whole canonical ledger, capital purchases and all,
+    # and the point of the setting is to keep the Equipment register out of THIS tab.
+    #
+    # An install whose settings file predates the consolidation still names the old tabs.
+    # Those tabs are no longer imported, so the filter would match nothing and the tab
+    # would read zero; fall back to the log that does exist rather than to "everything",
+    # which would quietly pull capital purchases in here.
     only = load_json("sources.json").get("analysis_sources") or []
+    if not any(r["source"] in only for r in rows(
+            "SELECT DISTINCT source FROM transactions WHERE ledger_role='canonical'")):
+        only = ["All Orders"]
     src_sql = ""
     src_args = []
     if only:
