@@ -405,6 +405,11 @@ CREATE TABLE blanket_pos (
   -- set to override the estimate from the statements
   charged_override REAL,
   status        TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','closed')),
+  -- Which budget the money still on this PO belongs against. The app can usually work it
+  -- out from what has already been drawn - a Twist PO draws DNA synthesis - but a PO with
+  -- nothing drawn yet has nothing to infer from, and one vendor can straddle two
+  -- categories. Set here, it wins over what the draws imply.
+  category      TEXT REFERENCES categories(name),
   notes         TEXT,
   source        TEXT                    -- 'app' | 'orders': how the app learned of it
 );

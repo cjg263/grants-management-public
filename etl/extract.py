@@ -700,13 +700,14 @@ class Loader:
             self.cx.execute(
                 """INSERT OR REPLACE INTO blanket_pos
                    (po_number,vendor,grant_code,opened,expires,limit_override,
-                    charged_override,status,notes,source)
-                   VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                    charged_override,status,category,notes,source)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
                 (num, txt(po.get("vendor")), code,
                  po.get("opened") or None, po.get("expires") or None,
                  float(po["limit"]) if po.get("limit") not in (None, "") else None,
                  float(po["charged"]) if po.get("charged") not in (None, "") else None,
                  "closed" if po.get("status") == "closed" else "open",
+                 self.category(txt(po.get("category"))) if txt(po.get("category")) else None,
                  po.get("notes"), po.get("source") or "app"))
             self.load_po_increases(num, po.get("increases"))
             n += 1
@@ -1509,10 +1510,28 @@ class Loader:
         n = 0
         for r in range(2, ws.max_row + 1):
             nm = txt(ws.cell(r, hdr.get(name_col, 0)).value) if name_col in hdr else None
-            price = num(ws.cell(r, hdr[price_col]).value) if price_col in hdr else 0
+            raw_price = ws.cell(r, hdr[price_col]).value if price_col in hdr else None
+            price = num(raw_price)
             if not nm and not price:
                 continue
-            iso, _ = as_date(ws.cell(r, hdr["Date Ordered"]).value) if "Date Ordered" in hdr else (None, None)
+            # A line with no price is imported anyway - it happened, and dropping it would
+            # lose the order as well as the money - but it counts as $0 until the vendor
+            # invoices it. Say so, or the money is just quietly absent from every total.
+            if nm and txt(raw_price) is None:
+                self.issue("warning", "orders", f"{tab}!row{r}",
+                           f"{nm!r} has no price, so it counts as $0 - fill it in once the "
+                           f"vendor has invoiced it")
+            iso, derr = (as_date(ws.cell(r, hdr["Date Ordered"]).value)
+                         if "Date Ordered" in hdr else (None, None))
+            if derr:
+                self.issue(derr[0], "orders", f"{tab}!row{r}", derr[1])
+            elif not iso and nm and "Date Ordered" in hdr:
+                # every year-scoped view drops it: it cannot be put in a year it has no date
+                # for. Only worth saying when the tab HAS the column - a tab without one is
+                # a different problem, and one warning per row would bury it.
+                self.issue("warning", "orders", f"{tab}!row{r}",
+                           f"{nm!r} has no order date, so it is left out of the Analysis tab "
+                           f"and of anything else counted by year")
             y, _ = clean_year(ws.cell(r, hdr["Year"]).value if "Year" in hdr else None, iso)
             pid, _ = self.person(ws.cell(r, hdr[member_col]).value) if member_col and member_col in hdr else (None, None)
             code = txt(ws.cell(r, hdr["Project Number"]).value) if "Project Number" in hdr else None

@@ -177,16 +177,20 @@ def app_settings():
     }
 
 
-def po_outstanding_by_grant():
-    """Per grant, how much of its OPEN blanket POs is committed but not yet charged.
+def po_outstanding_rows():
+    """Every OPEN blanket PO with what is committed on it but not yet charged.
 
     The same arithmetic the POs tab does - the ceiling (encumbrance lines, or a figure
-    entered, plus money added by hand) less what has been drawn against it - summed by the
-    fund each PO is filed under. It is one query rather than a walk over api_pos so the
-    Overview does not have to build that whole payload, and it turns on the same two
-    constants so the two views cannot disagree about a single PO.
+    entered, plus money added by hand) less what has been drawn against it. It is one
+    query rather than a walk over api_pos so a caller does not have to build that whole
+    payload, and it turns on the same two constants so the views cannot disagree about a
+    single PO.
+
+    `category` is the one its own draws fall in, which is how the Analysis tab knows which
+    budget the undrawn money belongs against. A PO with no draws yet has no category to
+    infer, and is reported with None rather than guessed at.
     """
-    out = {}
+    out = []
     for p in rows(f"""
         SELECT b.grant_code,
                COALESCE(b.limit_override, (
@@ -198,13 +202,26 @@ def po_outstanding_by_grant():
                COALESCE(b.charged_override, (
                    SELECT COALESCE(SUM(t.total),0) FROM transactions t
                     WHERE t.po_number = b.po_number AND t.ledger_role IN {PO_LEDGER}
-                      AND (t.category IS NULL OR t.category <> ?))) AS charged
+                      AND (t.category IS NULL OR t.category <> ?))) AS charged,
+               COALESCE(b.category, (
+                   SELECT t.category FROM transactions t
+                    WHERE t.po_number = b.po_number AND t.ledger_role IN {PO_LEDGER}
+                      AND t.category IS NOT NULL AND t.category <> ?
+                    GROUP BY t.category ORDER BY SUM(t.total) DESC LIMIT 1)) AS category
           FROM blanket_pos b
          WHERE b.status = 'open' AND b.grant_code IS NOT NULL AND TRIM(b.grant_code) <> ''
-        """, (PO_CATEGORY, PO_CATEGORY)):
-        left = (p["base"] or 0) + (p["added"] or 0) - (p["charged"] or 0)
+        """, (PO_CATEGORY, PO_CATEGORY, PO_CATEGORY)):
+        left = round((p["base"] or 0) + (p["added"] or 0) - (p["charged"] or 0), 2)
         if left > 0:
-            out[p["grant_code"]] = round(out.get(p["grant_code"], 0) + left, 2)
+            out.append({"grant_code": p["grant_code"], "category": p["category"], "left": left})
+    return out
+
+
+def po_outstanding_by_grant():
+    """The same thing, summed by the fund each PO is filed under."""
+    out = {}
+    for p in po_outstanding_rows():
+        out[p["grant_code"]] = round(out.get(p["grant_code"], 0) + p["left"], 2)
     return out
 
 
@@ -528,6 +545,9 @@ def write_po(body):
              "grant_code": (body.get("grant_code") or "").strip() or None,
              "opened": opened, "expires": expires,
              "status": "closed" if body.get("status") == "closed" else "open",
+             # which budget the money still on it belongs against; blank means "work it
+             # out from what has been drawn"
+             "category": (body.get("category") or "").strip() or None,
              "notes": (body.get("notes") or "").strip() or None,
              "source": body.get("source") or "app"}
     if lim is not None:
@@ -548,10 +568,11 @@ def write_po(body):
         cx.execute("DELETE FROM blanket_pos WHERE po_number IN (?,?)", (num, prev))
         cx.execute("""INSERT INTO blanket_pos
                       (po_number,vendor,grant_code,opened,expires,limit_override,
-                       charged_override,status,notes,source)
-                      VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                       charged_override,status,category,notes,source)
+                      VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
                    (num, entry["vendor"], entry["grant_code"], opened, expires,
-                    lim, charged, entry["status"], entry["notes"], entry["source"]))
+                    lim, charged, entry["status"], entry["category"], entry["notes"],
+                    entry["source"]))
         _sync_po_increases(cx, num, kept, drop=(num, prev))
 
     note = f"{num}" + (f" · {entry['vendor']}" if entry["vendor"] else "")
@@ -1472,7 +1493,7 @@ def api_pos():
         seen[r["po_number"].strip()] = dict(r)
 
     defined = rows("""SELECT po_number, vendor, grant_code, opened, expires,
-                             limit_override, charged_override, status, notes, source
+                             limit_override, charged_override, status, category, notes, source
                       FROM blanket_pos ORDER BY status, po_number""")
 
     out = []
@@ -1559,6 +1580,15 @@ def api_pos():
             "po_number": num, "vendor": vendor, "grant_code": fund,
             "opened": po["opened"] or (log.get("first") or None),
             "expires": po["expires"], "status": po["status"], "notes": po["notes"],
+            "category": po["category"],
+            # what the draws imply, so the form can offer it when nothing is set
+            "category_inferred": (max(
+                ((c["category"], c["amt"]) for c in rows(
+                    f"""SELECT t.category category, SUM(t.total) amt FROM transactions t
+                        WHERE t.po_number=? AND t.ledger_role IN {PO_LEDGER}
+                          AND t.category IS NOT NULL AND t.category <> ?
+                        GROUP BY t.category""", (num, PO_CATEGORY))),
+                key=lambda x: x[1], default=(None, 0))[0]),
             "authorised": round(authorised or 0, 2),
             "authorised_from_log": from_log,
             "authorised_base": round(base or 0, 2),
@@ -1618,6 +1648,8 @@ def api_pos():
             "vendors": [r["vendor"] for r in rows(
                 "SELECT DISTINCT vendor FROM transactions WHERE vendor IS NOT NULL "
                 "AND TRIM(vendor)<>'' ORDER BY vendor")],
+            "categories": [r["name"] for r in rows(
+                "SELECT name FROM categories WHERE kind <> 'personnel' ORDER BY name")],
             "has_statements": one("SELECT COUNT(*) n FROM admin_charges")["n"] > 0,
             "totals": {
                 "count": len(out),
@@ -2132,6 +2164,18 @@ def api_analysis(basis="fiscal", year=None, grant="all"):
         if c not in cats:
             cats.append(c)
 
+    # Money on an open PO is committed but not yet drawn, so it is not in `spent` here -
+    # this tab counts a PO as it is drawn, not as it is raised. It is shown against the
+    # budget it will land on. Only on the CURRENT year: an undrawn balance has no date, so
+    # putting it against a year already closed would be inventing one.
+    po_cat, po_grant = {}, {}
+    if year == this_year:
+        for r in po_outstanding_rows():
+            if r["grant_code"] in pick:
+                if r["category"]:
+                    po_cat[r["category"]] = round(po_cat.get(r["category"], 0) + r["left"], 2)
+                po_grant[r["grant_code"]] = round(po_grant.get(r["grant_code"], 0) + r["left"], 2)
+
     def line(cat, who):
         b = sum(budget.get((year, c, cat), 0) for c in who)
         s = sum(spent.get((year, c, cat), [0, 0])[0] for c in who)
@@ -2141,17 +2185,18 @@ def api_analysis(basis="fiscal", year=None, grant="all"):
                 "lines": n, "expected": round(exp, 2),
                 "variance": round(s - exp, 2), "remaining": round(b - s, 2),
                 "pace": round(s / exp, 3) if exp > 0 else None,
+                "po_committed": po_cat.get(cat, 0),
                 "used": round(s / b, 3) if b > 0 else None}
 
     cat_rows = [line(c, pick) for c in cats]
-    cat_rows = [r for r in cat_rows if r["budget"] or r["spent"]]
+    cat_rows = [r for r in cat_rows if r["budget"] or r["spent"] or r["po_committed"]]
     cat_rows.sort(key=lambda r: -max(r["budget"], r["spent"]))
 
     by_grant = []
     for code in codes + sorted(seen_codes - set(codes)):
         b = sum(budget.get((year, code, c), 0) for c in cats)
         s = sum(spent.get((year, code, c), [0, 0])[0] for c in cats)
-        if not b and not s:
+        if not b and not s and not po_grant.get(code):
             continue
         exp = b * pace
         nm = next((g["name"] for g in glist if g["code"] == code), code)
@@ -2159,6 +2204,7 @@ def api_analysis(basis="fiscal", year=None, grant="all"):
                          "expected": round(exp, 2), "variance": round(s - exp, 2),
                          "remaining": round(b - s, 2),
                          "pace": round(s / exp, 3) if exp > 0 else None,
+                         "po_committed": po_grant.get(code, 0),
                          "used": round(s / b, 3) if b > 0 else None})
     by_grant.sort(key=lambda r: -max(r["budget"], r["spent"]))
 
@@ -2187,6 +2233,12 @@ def api_analysis(basis="fiscal", year=None, grant="all"):
             "counted_sources": counted,
             "excluded_sources": left_out,
             "totals": {"budget": round(tb, 2), "spent": round(ts, 2),
+                       # the true figure, including any PO with nothing drawn against it
+                       # yet - such a PO has no category to infer, so it reaches the total
+                       # without reaching a category row. `po_uncategorised` says how much.
+                       "po_committed": round(sum(po_grant.values()), 2),
+                       "po_uncategorised": round(sum(po_grant.values())
+                                                 - sum(r["po_committed"] for r in cat_rows), 2),
                        "expected": round(tb * pace, 2),
                        "variance": round(ts - tb * pace, 2),
                        "remaining": round(tb - ts, 2),

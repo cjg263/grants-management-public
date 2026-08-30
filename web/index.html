@@ -197,6 +197,10 @@ label{font-size:12px;color:var(--ink2);font-weight:560;display:block;margin-bott
 .statusline[data-state="crit"] .btn{border-color:var(--crit);color:var(--crit)}
 .pacebar{position:relative;height:9px;border-radius:4px;background:var(--grid);min-width:96px;flex:none}
 .pacebar>i{display:block;height:100%;border-radius:4px}
+/* spend, then what is committed on an open PO - the plan mark is absolute, so it still
+   sits where it belongs once the segments are laid out in a row */
+.pacebar.stack{display:flex;overflow:hidden}
+.pacebar.stack>i{flex:0 0 auto;border-radius:0}
 .pacebar>b{position:absolute;top:-3px;width:2px;height:15px;background:var(--ink);opacity:.65}
 .badge{display:inline-block;background:var(--crit);color:#fff;border-radius:9px;padding:0 6px;
   font-size:10px;font-weight:700;margin-left:4px;vertical-align:1px}
@@ -2051,13 +2055,28 @@ function editPO(p, d){
           placeholder="${g.charged_estimate!=null?g.charged_estimate:"estimated"}"
           style="width:100%"></div>
     </div>
-    <div><label>Notes</label><input id="p_notes" value="${esc(g.notes||"")}" style="width:100%"></div>
+    <div class="row">
+      <div style="flex:1"><label>Category
+        <span class="muted">— which budget the money left on it belongs against</span></label>
+        <select id="p_cat" style="width:100%">
+          <option value="">${g.category_inferred
+            ? `— work it out from what is drawn (${esc(g.category_inferred)}) —`
+            : "— work it out from what is drawn —"}</option>
+          ${(d.categories||[]).map(c=>`<option value="${esc(c)}" ${
+            g.category===c?"selected":""}>${esc(c)}</option>`).join("")}
+        </select></div>
+      <div style="flex:1"><label>Notes</label>
+        <input id="p_notes" value="${esc(g.notes||"")}" style="width:100%"></div>
+    </div>
     <p class="muted" style="font-size:12px;margin:0">The <b>starting ceiling</b> is normally left
     blank: the order log already records what was put on the PO. Fill it in when the agreed amount
     differs from what was logged. To record a top-up <i>since</i> — money the order log never saw —
     use <b>+ Money</b> rather than raising this figure, so what was added stays visible. <b>Charged so far</b> is worth filling in whenever the vendor or your finance
     office tells you the real number — the app can only estimate it, because the statements do not
-    carry PO numbers. Saved to <span class="mono">etl/blanket_pos.json</span>.</p>`,
+    carry PO numbers. <b>Category</b> is normally left alone: what a PO has already paid for says
+    which budget it draws on. Set it when nothing has been drawn yet, or when the vendor straddles
+    two categories and the guess is the wrong one — it decides where the money still on this PO
+    shows up on the <b>Analysis</b> tab. Saved to <span class="mono">etl/blanket_pos.json</span>.</p>`,
     () => {
       const num=($("#p_num").value||"").trim();
       if(!num) throw new Error("a PO number is required");
@@ -2065,7 +2084,8 @@ function editPO(p, d){
         vendor:$("#p_vendor").value, grant_code:$("#p_fund").value,
         opened:$("#p_opened").value, expires:$("#p_expires").value,
         status:$("#p_status").value, limit:$("#p_limit").value,
-        charged:$("#p_charged").value, notes:$("#p_notes").value,
+        charged:$("#p_charged").value, category:$("#p_cat").value,
+        notes:$("#p_notes").value,
         source: isNew ? "app" : undefined});
     },
     () => {
@@ -2521,19 +2541,30 @@ BUILD.analysis = async el => {
   const t = d.totals, pace = d.pace;
 
   // "on track" is measured against how much of the year's person-months are behind us
+  // Only spending ahead of plan is a problem worth colouring for. Behind plan is money
+  // still in hand, so it reads the same as on track: the bar is there to catch a fund
+  // being burned faster than the year is passing, not to chase an underspend.
   const verdict = r => {
     if(r.pace==null) return ["muted","no budget"];
     if(r.pace >= 1.10) return ["crit","ahead of plan"];
-    if(r.pace <= 0.75) return ["warn","behind plan"];
+    if(r.pace <= 0.75) return ["good","behind plan"];
     return ["good","on track"];
   };
   const bar = r => {
     const [tone] = verdict(r);
     const col = tone==="crit"?"var(--crit)":tone==="warn"?"var(--warn)":tone==="good"?"var(--good)":"var(--muted)";
     const fill = r.budget>0 ? Math.min(1, r.spent/r.budget) : 0;
-    return `<div class="pacebar" title="${money(r.spent)} of ${money(r.budget)} · the mark is ${
-      Math.round(pace*100)}% through the year">
-      <i style="width:${(fill*100).toFixed(1)}%;background:${col}"></i>
+    // Money sitting on an open PO is committed to this budget but not drawn against it,
+    // so it rides after the spend rather than inside it. It genuinely is extra here: this
+    // tab counts a PO as it is drawn, so none of it is in `spent` yet.
+    const enc = r.po_committed||0;
+    const epct = r.budget>0 ? Math.min(1-fill, enc/r.budget)*100 : 0;
+    return `<div class="pacebar${enc?" stack":""}" title="${esc(
+      money(r.spent)+" of "+money(r.budget)
+      + (enc?" · "+money(enc)+" more committed on an open PO":"")
+      + " · the mark is "+Math.round(pace*100)+"% through the year")}">
+      <i style="width:${(fill*100).toFixed(1)}%;background:${col}"></i>${
+      enc?`<i style="width:${epct.toFixed(1)}%;background:var(--warn)"></i>`:""}
       ${r.budget>0?`<b style="left:${(Math.min(1,pace)*100).toFixed(1)}%"></b>`:""}</div>`;
   };
   const cells = r => `
@@ -2618,7 +2649,11 @@ BUILD.analysis = async el => {
     from ${(d.counted_sources||[]).map(s=>`<span class="mono">${esc(s)}</span>`).join(" and ")}, plus
     logged travel, plus whatever has been drawn against a declared blanket PO on the vendor tabs.
     Raising a PO is not counted here — it is money set aside, against no budget of its own — so what
-    a PO pays for lands in this table as it is actually drawn, under its own category.${(d.excluded_sources||[]).length?` It leaves out the
+    a PO pays for lands in this table as it is actually drawn, under its own category. What is left
+    on an open PO shows as the <b style="color:var(--warn)">yellow</b> part of the bar: committed to
+    that budget, not yet drawn against it.${d.totals.po_uncategorised
+      ? ` ${money(d.totals.po_uncategorised)} of it is on a PO with nothing drawn yet, so there is no
+        category to put it under — it is in the total and the grant below, but in no row above.` : ""}${(d.excluded_sources||[]).length?` It leaves out the
     ${d.excluded_sources.map(s=>`<span class="mono">${esc(s.source)}</span> tab (${s.n} rows,
       ${money(s.amount)})`).join(", ")} — still counted everywhere else in the app, including the
     runway and the grant pages.`:""} Set <span class="mono">analysis_sources</span> in
