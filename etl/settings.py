@@ -19,6 +19,7 @@ because existing installs already have the live file and will not be re-seeded. 
 settings have to read as optional, with the code supplying the default. Everything here
 already works that way.
 """
+import hashlib
 import json
 import os
 import shutil
@@ -26,6 +27,26 @@ import shutil
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXAMPLES = os.path.join(ROOT, "etl", "examples")
 LIVE = os.path.join(ROOT, "etl")
+SCHEMA = os.path.join(ROOT, "db", "schema.sql")
+
+
+def schema_hash():
+    """A fingerprint of db/schema.sql as it stands on disk, or None if it is unreadable.
+
+    The database is derived data and deliberately does not sync between machines - each
+    builds its own from the spreadsheets and etl/*.json. That makes a schema change easy
+    to miss: `git pull` brings a new table, this machine's database is still the old
+    shape, and the first sign of it is a tab that will not draw ("no such table: ...").
+
+    So extract.py records this hash in `db_build` as it builds, and serve.py compares it
+    against the file at launch. Both sides must compute it the same way, which is why it
+    lives here rather than being written out twice.
+    """
+    try:
+        with open(SCHEMA, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()[:16]
+    except OSError:
+        return None
 
 
 def ensure_settings(verbose=False):

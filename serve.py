@@ -177,6 +177,37 @@ def app_settings():
     }
 
 
+def po_outstanding_by_grant():
+    """Per grant, how much of its OPEN blanket POs is committed but not yet charged.
+
+    The same arithmetic the POs tab does - the ceiling (encumbrance lines, or a figure
+    entered, plus money added by hand) less what has been drawn against it - summed by the
+    fund each PO is filed under. It is one query rather than a walk over api_pos so the
+    Overview does not have to build that whole payload, and it turns on the same two
+    constants so the two views cannot disagree about a single PO.
+    """
+    out = {}
+    for p in rows(f"""
+        SELECT b.grant_code,
+               COALESCE(b.limit_override, (
+                   SELECT COALESCE(SUM(t.total),0) FROM transactions t
+                    WHERE t.po_number = b.po_number AND t.ledger_role IN {PO_LEDGER}
+                      AND t.category = ?)) AS base,
+               (SELECT COALESCE(SUM(i.amount),0) FROM po_increases i
+                 WHERE i.po_number = b.po_number) AS added,
+               COALESCE(b.charged_override, (
+                   SELECT COALESCE(SUM(t.total),0) FROM transactions t
+                    WHERE t.po_number = b.po_number AND t.ledger_role IN {PO_LEDGER}
+                      AND (t.category IS NULL OR t.category <> ?))) AS charged
+          FROM blanket_pos b
+         WHERE b.status = 'open' AND b.grant_code IS NOT NULL AND TRIM(b.grant_code) <> ''
+        """, (PO_CATEGORY, PO_CATEGORY)):
+        left = (p["base"] or 0) + (p["added"] or 0) - (p["charged"] or 0)
+        if left > 0:
+            out[p["grant_code"]] = round(out.get(p["grant_code"], 0) + left, 2)
+    return out
+
+
 def api_overview():
     """Headline figures, built from the same per-term engine as the grant pages so the
     Overview cannot drift from them."""
@@ -185,6 +216,7 @@ def api_overview():
     # - a large negative balance for a fund that is not overspent and cannot be. Those are
     # reported in months, on the Runway tab.
     grants = []
+    _PO_LEFT = po_outstanding_by_grant()
     for row in rows("""SELECT id, code, name, status, starting_balance FROM grants
                        WHERE unit = 'dollars'
                        ORDER BY status, starting_balance DESC"""):
@@ -195,6 +227,17 @@ def api_overview():
         g = dict(row)
         g["award_total"] = award
         g["spent"] = round(spent, 2)
+        # How much of this grant's open POs has not been drawn yet.
+        #
+        # This is NOT money to add to anything. Raising a PO logs its ceiling as an
+        # ordinary order line with a date, and the draws against it are deliberately not
+        # counted (they are `vendor_detail`), so the whole ceiling is ALREADY inside
+        # `spent` or `committed` from the day it was raised - the app has been doing
+        # encumbrance accounting all along. This figure is a subset of that, reported so
+        # the Overview can show how much of the spend it already counts is a ceiling
+        # nobody has drawn against. Adding it to spend, or taking it off the balance,
+        # counts the same money twice.
+        g["po_outstanding"] = _PO_LEFT.get(row["code"], 0)
         g["balance"] = round(award - spent, 2)
         g["committed"] = round(committed, 2)
         g["uncommitted"] = round(award - spent - committed, 2)
@@ -404,6 +447,257 @@ def write_runway_tracked(body):
             + (" — chosen for you, nothing is set" if not clean and names else ""))
     return {"ok": True, "persisted_to": "etl/grants.json", "tracked": now,
             "saved_note": note}
+
+
+def _po_increases_of(cfg, num):
+    """The money-added entries on file for a PO, cleaned up and in order."""
+    for p in (cfg.get("pos") or []):
+        if p.get("po_number") != num:
+            continue
+        out = []
+        for inc in (p.get("increases") or []):
+            try:
+                amt = float(inc.get("amount"))
+            except (TypeError, ValueError):
+                continue
+            out.append({"seq": int(inc.get("seq") or len(out) + 1),
+                        "dated": (inc.get("dated") or None),
+                        "amount": round(amt, 2),
+                        "note": (inc.get("note") or None)})
+        out.sort(key=lambda i: (i["dated"] is None, i["dated"] or "", i["seq"]))
+        return out
+    return []
+
+
+def _sync_po_increases(cx, num, increases, drop=()):
+    """Rewrite a PO's money-added rows to match the file. Called inside a db() block."""
+    for d in (drop or (num,)):
+        cx.execute("DELETE FROM po_increases WHERE po_number=?", (d,))
+    for inc in (increases or []):
+        cx.execute("INSERT INTO po_increases (po_number,seq,dated,amount,note) "
+                   "VALUES(?,?,?,?,?)",
+                   (num, inc["seq"], inc["dated"], inc["amount"], inc["note"]))
+
+
+def write_po(body):
+    """Add or edit one blanket purchase order."""
+    num = (body.get("po_number") or "").strip()
+    if not num:
+        return {"error": "a PO number is required"}
+    # An edit says which record it is editing; an add does not. Without that distinction,
+    # adding a PO whose number already exists silently overwrites the one on file - which
+    # is data loss dressed up as a save.
+    prev = (body.get("prev_number") or "").strip()
+    is_new = not prev
+    if is_new:
+        prev = num
+
+    cfg = load_json("blanket_pos.json")
+    cfg.setdefault("pos", [])
+    clash = any(p.get("po_number") == num for p in cfg["pos"])
+    if clash and (is_new or num != prev):
+        return {"error": f"{num!r} is already on the list — edit that one instead"}
+
+    for label, key in (("opened", "opened"), ("expires", "expires")):
+        d = (body.get(key) or "").strip()
+        if d and not SPAN.parse_iso(d):
+            return {"error": f"{label} date {d!r} is not a date - use YYYY-MM-DD"}
+    opened = (body.get("opened") or "").strip() or None
+    expires = (body.get("expires") or "").strip() or None
+    if opened and expires and expires < opened:
+        return {"error": "it expires before it was opened"}
+
+    def money_or_none(k):
+        v = body.get(k)
+        if v in (None, ""):
+            return None
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            raise ValueError(f"{k} must be a number")
+    try:
+        lim, charged = money_or_none("limit"), money_or_none("charged")
+    except ValueError as e:
+        return {"error": str(e)}
+    for label, v in (("limit", lim), ("charged", charged)):
+        if v is not None and v < 0:
+            return {"error": f"{label} cannot be negative"}
+
+    entry = {"po_number": num,
+             "vendor": (body.get("vendor") or "").strip() or None,
+             "grant_code": (body.get("grant_code") or "").strip() or None,
+             "opened": opened, "expires": expires,
+             "status": "closed" if body.get("status") == "closed" else "open",
+             "notes": (body.get("notes") or "").strip() or None,
+             "source": body.get("source") or "app"}
+    if lim is not None:
+        entry["limit"] = lim
+    if charged is not None:
+        entry["charged"] = charged
+    # Money added to the PO belongs to the PO, not to this form. Editing the vendor - or
+    # renaming the number - must carry it across, or the ceiling silently drops.
+    kept = _po_increases_of(cfg, prev) or _po_increases_of(cfg, num)
+    if kept:
+        entry["increases"] = kept
+
+    cfg["pos"] = [p for p in cfg["pos"] if p.get("po_number") not in (num, prev)] + [entry]
+    cfg["pos"].sort(key=lambda p: p.get("po_number") or "")
+    save_json("blanket_pos.json", cfg)
+
+    with db() as cx:
+        cx.execute("DELETE FROM blanket_pos WHERE po_number IN (?,?)", (num, prev))
+        cx.execute("""INSERT INTO blanket_pos
+                      (po_number,vendor,grant_code,opened,expires,limit_override,
+                       charged_override,status,notes,source)
+                      VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                   (num, entry["vendor"], entry["grant_code"], opened, expires,
+                    lim, charged, entry["status"], entry["notes"], entry["source"]))
+        _sync_po_increases(cx, num, kept, drop=(num, prev))
+
+    note = f"{num}" + (f" · {entry['vendor']}" if entry["vendor"] else "")
+    if num != prev:
+        note = f"{prev} → {note}"
+    return {"ok": True, "persisted_to": "etl/blanket_pos.json", "po_number": num,
+            "saved_note": note + " saved"}
+
+
+def remove_po(body):
+    """Take a blanket PO off the list. The order lines carrying it are untouched."""
+    num = (body.get("po_number") or "").strip()
+    if not num:
+        return {"error": "which PO?"}
+    cfg = load_json("blanket_pos.json")
+    before = len(cfg.get("pos") or [])
+    cfg["pos"] = [p for p in (cfg.get("pos") or []) if p.get("po_number") != num]
+    if len(cfg["pos"]) == before:
+        return {"error": f"{num!r} is not on file"}
+    save_json("blanket_pos.json", cfg)
+    with db() as cx:
+        cx.execute("DELETE FROM blanket_pos WHERE po_number=?", (num,))
+        cx.execute("DELETE FROM po_increases WHERE po_number=?", (num,))
+    n = one("SELECT COUNT(*) n FROM transactions WHERE po_number=? AND ledger_role='canonical'",
+            (num,))["n"]
+    return {"ok": True, "persisted_to": "etl/blanket_pos.json",
+            "saved_note": (f"{num} removed from the PO list"
+                           + (f" · its {n} order line(s) are untouched" if n else ""))}
+
+
+def write_po_money(body):
+    """Add money to an existing blanket PO, or edit one such addition.
+
+    A top-up normally reaches the app on its own: purchasing raises the ceiling, a line
+    carrying the PO number appears in the order log, and the ceiling goes up with it. This
+    is for the top-up that never lands there - agreed by phone or email, with nothing to
+    import. It is ADDED to the ceiling rather than replacing it, so it composes with both
+    the order log and a ceiling entered by hand.
+    """
+    num = (body.get("po_number") or "").strip()
+    if not num:
+        return {"error": "which PO?"}
+    cfg = load_json("blanket_pos.json")
+    if not any(p.get("po_number") == num for p in (cfg.get("pos") or [])):
+        return {"error": f"{num!r} is not on the PO list — add the PO first"}
+
+    v = body.get("amount")
+    try:
+        amount = round(float(v), 2)
+    except (TypeError, ValueError):
+        return {"error": "how much is being added? enter an amount"}
+    if amount == 0:
+        return {"error": "adding nothing would not change the ceiling"}
+
+    dated = (body.get("dated") or "").strip() or None
+    if dated and not SPAN.parse_iso(dated):
+        return {"error": f"the date {dated!r} is not a date - use YYYY-MM-DD"}
+
+    incs = _po_increases_of(cfg, num)
+    seq = body.get("seq")
+    seq = int(seq) if str(seq or "").strip().lstrip("-").isdigit() else None
+    if seq is not None and not any(i["seq"] == seq for i in incs):
+        return {"error": "that addition is no longer on file — reopen the PO"}
+    entry = {"seq": seq if seq is not None else (max([i["seq"] for i in incs], default=0) + 1),
+             "dated": dated, "amount": amount,
+             "note": (body.get("note") or "").strip() or None}
+    incs = [i for i in incs if i["seq"] != entry["seq"]] + [entry]
+    incs.sort(key=lambda i: (i["dated"] is None, i["dated"] or "", i["seq"]))
+
+    for p in cfg["pos"]:
+        if p.get("po_number") == num:
+            p["increases"] = incs
+    save_json("blanket_pos.json", cfg)
+    with db() as cx:
+        _sync_po_increases(cx, num, incs)
+
+    # The whole point of an addition is that the order log missed it. Say so when the log
+    # looks like it did not, rather than quietly raising the ceiling twice for one top-up.
+    dup = _po_money_clash(num, entry)
+    note = f"${amount:,.2f} added to {num}" + (f" on {dated}" if dated else "")
+    if dup:
+        note += (f" · careful: the order log already carries a ${amount:,.2f} line on this"
+                 f" PO{' dated ' + dup if dup != '?' else ''}, so the ceiling may now count"
+                 f" the same top-up twice")
+    return {"ok": True, "persisted_to": "etl/blanket_pos.json", "po_number": num,
+            "seq": entry["seq"], "clash": dup, "saved_note": note}
+
+
+def remove_po_money(body):
+    """Take back one addition to a PO's ceiling."""
+    num = (body.get("po_number") or "").strip()
+    seq = body.get("seq")
+    if not num or not str(seq or "").strip().lstrip("-").isdigit():
+        return {"error": "which addition?"}
+    seq = int(seq)
+    cfg = load_json("blanket_pos.json")
+    incs = _po_increases_of(cfg, num)
+    gone = next((i for i in incs if i["seq"] == seq), None)
+    if not gone:
+        return {"error": "that addition is not on file"}
+    incs = [i for i in incs if i["seq"] != seq]
+    for p in cfg["pos"]:
+        if p.get("po_number") == num:
+            if incs:
+                p["increases"] = incs
+            else:
+                p.pop("increases", None)
+    save_json("blanket_pos.json", cfg)
+    with db() as cx:
+        _sync_po_increases(cx, num, incs)
+    return {"ok": True, "persisted_to": "etl/blanket_pos.json",
+            "saved_note": f"${gone['amount']:,.2f} taken back off {num}"}
+
+
+def _po_money_clash(num, inc):
+    """The date of an order line that looks like the same top-up, or None.
+
+    Same PO, same amount, within 45 days. Returns '?' when the line carries no date - it
+    still matches on amount, and saying nothing would be the more misleading answer.
+    """
+    when = SPAN.parse_iso(inc["dated"] or "")
+    for r in rows("SELECT date_ordered, ROUND(total,2) total FROM transactions "
+                  "WHERE po_number=? AND ledger_role='canonical'", (num,)):
+        if r["total"] != inc["amount"]:
+            continue
+        other = SPAN.parse_iso(r["date_ordered"] or "")
+        if when and other and abs((other - when).days) > 45:
+            continue
+        return r["date_ordered"] or "?"
+    return None
+
+
+def write_po_ignore(body):
+    """Stop offering a PO#-column value as a blanket PO - a card, a charge string."""
+    num = (body.get("po_number") or "").strip()
+    if not num:
+        return {"error": "which value?"}
+    cfg = load_json("blanket_pos.json")
+    ig = [x for x in (cfg.get("ignore_po_numbers") or []) if str(x).strip().lower() != num.lower()]
+    if not body.get("undo"):
+        ig.append(num)
+    cfg["ignore_po_numbers"] = sorted(set(ig))
+    save_json("blanket_pos.json", cfg)
+    return {"ok": True, "persisted_to": "etl/blanket_pos.json",
+            "saved_note": (f"{num} will not be suggested again" if not body.get("undo")
+                           else f"{num} can be suggested again")}
 
 
 def write_scenario(body):
@@ -1089,6 +1383,251 @@ def write_calendar(body):
     out = do_reimport()
     return out | {"ok": True, "persisted_to": "etl/calendar.json",
                   "warnings": warn, "saved_note": note}
+
+
+def _vendor_matcher():
+    """Turn the audit's vendor aliases into a lookup from any spelling to one name.
+
+    Reused rather than rebuilt: the statements call Twist "Twist Bioscience Corp" and IDT
+    "Integrated DNA Technologies Inc", and that translation is already maintained in
+    etl/audit.json for the audit. One table means adding an alias fixes both at once.
+    """
+    out = {}
+    for canon, spellings in ((load_json("audit.json") or {}).get("vendor_aliases") or {}).items():
+        if canon.startswith("_"):
+            continue
+        out[canon.strip().lower()] = canon
+        for sp in (spellings or []):
+            out[str(sp).strip().lower()] = canon
+    return out
+
+
+def _canon_vendor(name, table=None):
+    t = table if table is not None else _vendor_matcher()
+    n = (name or "").strip().lower()
+    return t.get(n, n)
+
+
+def _same_vendor(supplier, vendor, want, table):
+    """Is this statement supplier the PO's vendor?
+
+    The alias table first, since that is maintained and exact. Failing that, fall back to
+    one name being a prefix of the other - "Twist" against "Twist Bioscience Corp" - which
+    is the shape a shortened vendor name takes. Deliberately a PREFIX and not a substring:
+    "NEB" must not swallow "Nebraska Scientific", and a bare containment test would.
+    """
+    sup_canon = _canon_vendor(supplier, table)
+    if sup_canon == want:
+        return True
+    a = (supplier or "").strip().lower()
+    b = (vendor or "").strip().lower()
+    if len(b) < 3:
+        return False
+    for x, y in ((a, b), (sup_canon, b), (a, want), (sup_canon, want)):
+        if x and y and (x.startswith(y) or y.startswith(x)):
+            return True
+    return False
+
+
+# A blanket PO has two sides in the order log, told apart by category: lines in
+# PO_CATEGORY put money ON the PO, every other line carrying the number draws it down.
+# PO_LEDGER is which ledgers count - `mirror` is the grants workbook's own copy of the
+# same spending and including it would count every draw twice.
+PO_CATEGORY = "Purchase Order"
+PO_LEDGER = "('canonical','vendor_detail')"
+
+
+def api_pos():
+    """Blanket purchase orders, with what is left on each.
+
+    Both sides of a PO now come from the order log, because every line in it carries the
+    PO number. What separates them is the CATEGORY:
+
+    AUTHORISED is the encumbrance. Setting a PO up and topping it up are logged as lines
+    in the `Purchase Order` category carrying its number, so the ceiling is their sum. A
+    top-up agreed by phone or email never lands there, so money can also be added by hand;
+    that is ADDED on top of the base ceiling rather than replacing it.
+
+    CHARGED is what has been drawn against it: every OTHER line carrying the number, from
+    the vendor tabs as well as New Orders. This is a real figure, not a guess.
+
+    The university's statements are still matched by supplier and date, but only as a
+    CROSS-CHECK now (`charged_estimate`) - what the university has billed against what the
+    lab has ordered. It is no longer what `charged` reports.
+    """
+    vt = _vendor_matcher()
+    ignore = {str(x).strip().lower() for x in
+              ((load_json("blanket_pos.json") or {}).get("ignore_po_numbers") or [])}
+
+    # every PO number the order log actually uses, with its top-ups
+    seen = {}
+    for r in rows("""SELECT t.po_number, t.vendor, COUNT(*) n, ROUND(SUM(t.total),2) amount,
+                            MIN(t.date_ordered) first, MAX(t.date_ordered) last,
+                            COUNT(DISTINCT COALESCE(g.code,'?')) funds,
+                            MIN(COALESCE(g.code,'')) fund
+                     FROM transactions t LEFT JOIN grants g ON g.id = t.grant_id
+                     WHERE t.ledger_role='canonical' AND t.po_number IS NOT NULL
+                       AND TRIM(t.po_number) <> ''
+                     GROUP BY t.po_number"""):
+        seen[r["po_number"].strip()] = dict(r)
+
+    defined = rows("""SELECT po_number, vendor, grant_code, opened, expires,
+                             limit_override, charged_override, status, notes, source
+                      FROM blanket_pos ORDER BY status, po_number""")
+
+    out = []
+    for po in defined:
+        num = po["po_number"]
+        log = seen.get(num) or {}
+        vendor = po["vendor"] or log.get("vendor")
+        fund = po["grant_code"] or (log.get("fund") or None)
+
+        # The encumbrance: `Purchase Order` lines only. Before the order log carried a
+        # category this had to take every line on the number, which happened to be right
+        # only because the draws sat on vendor tabs the query did not reach.
+        topups = rows(f"""SELECT t.order_no, t.item, t.date_ordered, ROUND(t.total,2) amount,
+                                COALESCE(g.code,'') fund
+                         FROM transactions t LEFT JOIN grants g ON g.id = t.grant_id
+                         WHERE t.po_number = ? AND t.ledger_role IN {PO_LEDGER}
+                           AND t.category = '{PO_CATEGORY}'
+                         ORDER BY t.date_ordered""", (num,))
+        from_log = round(sum(x["amount"] or 0 for x in topups), 2)
+
+        # What has been drawn against it: every other line carrying the number. New Orders
+        # and the vendor tabs both reach here; `mirror` is the grants workbook's separate
+        # ledger and would count the same spending twice.
+        draws = rows(f"""SELECT t.order_no, t.item, t.vendor, t.date_ordered,
+                                ROUND(t.total,2) amount, COALESCE(g.code,'') fund, t.source
+                         FROM transactions t LEFT JOIN grants g ON g.id = t.grant_id
+                         WHERE t.po_number = ? AND t.ledger_role IN {PO_LEDGER}
+                           AND (t.category IS NULL OR t.category <> '{PO_CATEGORY}')
+                         ORDER BY t.date_ordered""", (num,))
+        charged_log = round(sum(x["amount"] or 0 for x in draws), 2)
+
+        # Draws that landed on a fund other than the one the PO is filed under. The money
+        # is still spent, but it is coming off a different grant than this PO's remaining
+        # balance implies - so the balance is not what it looks like.
+        offfund = {}
+        for x in draws:
+            f = (x["fund"] or "").strip()
+            if fund and f and f != fund:
+                e = offfund.setdefault(f, {"fund": f, "n": 0, "amount": 0.0})
+                e["n"] += 1
+                e["amount"] = round(e["amount"] + (x["amount"] or 0), 2)
+        off_funds = sorted(offfund.values(), key=lambda e: -e["amount"])
+        off_amount = round(sum(e["amount"] for e in off_funds), 2)
+        base = po["limit_override"] if po["limit_override"] is not None else from_log
+        # Money added by hand sits ON TOP of the base ceiling, so it composes with both a
+        # ceiling the order log implies and one entered by hand.
+        added_rows = [dict(i) for i in rows(
+            "SELECT seq, dated, amount, note FROM po_increases WHERE po_number=? "
+            "ORDER BY dated IS NULL, dated, seq", (num,))]
+        for i in added_rows:
+            i["clashes_with"] = _po_money_clash(num, i)
+        added = round(sum(i["amount"] or 0 for i in added_rows), 2)
+        authorised = round((base or 0) + added, 2)
+
+        # the estimate: this supplier, this fund, inside the window
+        want = _canon_vendor(vendor, vt)
+        lo = po["opened"] or (log.get("first") or None)
+        hi = po["expires"] or None
+        matched, charged_est = [], 0.0
+        supplier_seen = False
+        if want:
+            for c in rows("""SELECT supplier, item_date, ROUND(amount,2) amount, exp_type,
+                                    COALESCE(g.code,ac.project_number) fund
+                             FROM admin_charges ac LEFT JOIN grants g ON g.id = ac.grant_id
+                             WHERE ac.reclass = 0 AND ac.kind='nonsalary'
+                               AND ac.supplier IS NOT NULL"""):
+                if not _same_vendor(c["supplier"], vendor, want, vt):
+                    continue
+                supplier_seen = True
+                if fund and c["fund"] and c["fund"] != fund:
+                    continue
+                d = c["item_date"] or ""
+                if lo and d and d < lo:
+                    continue
+                if hi and d and d > hi:
+                    continue
+                matched.append(dict(c))
+                charged_est += c["amount"] or 0
+        charged_est = round(charged_est, 2)
+        charged = po["charged_override"] if po["charged_override"] is not None else charged_log
+        remaining = round((authorised or 0) - (charged or 0), 2)
+
+        out.append({
+            "po_number": num, "vendor": vendor, "grant_code": fund,
+            "opened": po["opened"] or (log.get("first") or None),
+            "expires": po["expires"], "status": po["status"], "notes": po["notes"],
+            "authorised": round(authorised or 0, 2),
+            "authorised_from_log": from_log,
+            "authorised_base": round(base or 0, 2),
+            "limit_override": po["limit_override"],
+            "added": added,
+            "increases": added_rows,
+            # an addition the order log looks to carry too: the ceiling may count it twice
+            "money_clashes": sum(1 for i in added_rows if i["clashes_with"]),
+            "charged": round(charged or 0, 2),
+            "charged_from_log": charged_log,
+            "charged_source": "entered" if po["charged_override"] is not None else "order log",
+            "draws": [dict(x) for x in draws],
+            "draw_count": len(draws),
+            # charges on this PO that hit a different grant than it is filed under
+            "off_fund": off_funds,
+            "off_fund_amount": off_amount,
+            # the university's statements, matched by supplier and date. A CROSS-CHECK
+            # against what the lab logged, not the figure `charged` reports.
+            "charged_estimate": charged_est,
+            "charged_override": po["charged_override"],
+            "remaining": remaining,
+            "used_pct": round(100.0 * (charged or 0) / authorised, 1) if authorised else None,
+            "topups": [dict(t) for t in topups],
+            "topup_count": len(topups),
+            "matched_charges": len(matched),
+            # $0 estimated can mean "nothing was billed" or "the vendor name matches
+            # nothing in the statements". Those are opposite facts and must not look alike.
+            "vendor_unmatched": bool(vendor and not supplier_seen),
+            "matched": sorted(matched, key=lambda c: c["item_date"] or "")[-25:],
+            "last_topup": (topups[-1]["date_ordered"] if topups else None),
+            "funds_on_log": log.get("funds") or 0,
+        })
+
+    # PO numbers the order log uses that have not been declared - offered, not assumed
+    known = {p["po_number"] for p in defined}
+    suggestions = []
+    for num, r in sorted(seen.items(), key=lambda kv: -(kv[1]["amount"] or 0)):
+        if num in known or num.strip().lower() in ignore:
+            continue
+        span = 0
+        if r["first"] and r["last"]:
+            span = (SPAN.parse_iso(r["last"]) - SPAN.parse_iso(r["first"])).days \
+                if SPAN.parse_iso(r["first"]) and SPAN.parse_iso(r["last"]) else 0
+        suggestions.append({
+            "po_number": num, "vendor": r["vendor"], "orders": r["n"],
+            "amount": r["amount"], "first": r["first"], "last": r["last"],
+            "days": span, "fund": r["fund"] or None, "funds": r["funds"],
+            # what a blanket PO looks like: one vendor, topped up more than once, over months
+            "looks_blanket": bool(r["n"] > 1 and span > 60 and r["funds"] == 1),
+        })
+
+    return {"pos": out,
+            "suggestions": suggestions,
+            "ignored": sorted(ignore),
+            "grants": rows("SELECT code, name FROM grants WHERE " + spendable_sql()
+                           + " ORDER BY name"),
+            "vendors": [r["vendor"] for r in rows(
+                "SELECT DISTINCT vendor FROM transactions WHERE vendor IS NOT NULL "
+                "AND TRIM(vendor)<>'' ORDER BY vendor")],
+            "has_statements": one("SELECT COUNT(*) n FROM admin_charges")["n"] > 0,
+            "totals": {
+                "count": len(out),
+                "open": sum(1 for p in out if p["status"] == "open"),
+                "authorised": round(sum(p["authorised"] for p in out), 2),
+                "added": round(sum(p["added"] for p in out), 2),
+                "charged": round(sum(p["charged"] for p in out), 2),
+                "remaining": round(sum(p["remaining"] for p in out), 2),
+                "money_clashes": sum(p["money_clashes"] for p in out),
+            }}
 
 
 def api_people():
@@ -1984,43 +2523,53 @@ def write_supply_rates(body):
             "saved_note": f"{len(pm)} rate(s), ${total:,.2f} per person-month"}
 
 
-def api_corefac():
-    """Core-facility instrument charges: who used what, on which grant, and when."""
+def api_corefac(grant="all"):
+    """Core-facility instrument charges: who used what, on which grant, and when.
+
+    Lives on the Analysis tab now that the Orders sheet carries core facilities alongside
+    everything else. It takes that tab's GRANT filter so the two agree about whose
+    spending is on screen; it is NOT year-filtered, so these are all years.
+    """
     WHERE = "t.category='Core Facilities & External Services' AND t.ledger_role='canonical'"
-    tot = one(f"SELECT COUNT(*) n, COALESCE(SUM(t.total),0) amt FROM transactions t WHERE {WHERE}")
+    args = ()
+    if grant and grant != "all":
+        WHERE += " AND t.grant_id = (SELECT id FROM grants WHERE code = ?)"
+        args = (grant,)
+    tot = one(f"SELECT COUNT(*) n, COALESCE(SUM(t.total),0) amt FROM transactions t WHERE {WHERE}",
+              args)
     return {
-        "total": round(tot["amt"], 2), "lines": tot["n"],
+        "total": round(tot["amt"], 2), "lines": tot["n"], "grant": grant,
         "rate": one("SELECT per_person_month FROM supply_rates "
                     "WHERE category='Core Facilities & External Services'"),
         "by_instrument": rows(f"""SELECT t.item AS instrument, COUNT(*) uses,
                     ROUND(SUM(t.total),2) amount, ROUND(AVG(t.total),2) avg_charge,
                     MIN(t.date_ordered) first_use, MAX(t.date_ordered) last_use
                  FROM transactions t WHERE {WHERE}
-                 GROUP BY t.item ORDER BY amount DESC"""),
+                 GROUP BY t.item ORDER BY amount DESC""", args),
         "by_person": rows(f"""SELECT COALESCE(p.display_name,'(unattributed)') person, p.role,
                     COUNT(*) uses, ROUND(SUM(t.total),2) amount
                  FROM transactions t LEFT JOIN people p ON p.id=t.person_id
-                 WHERE {WHERE} GROUP BY p.display_name ORDER BY amount DESC"""),
+                 WHERE {WHERE} GROUP BY p.display_name ORDER BY amount DESC""", args),
         "by_grant": rows(f"""SELECT COALESCE(g.code,'(no project number)') code, g.name,
                     COUNT(*) uses, ROUND(SUM(t.total),2) amount
                  FROM transactions t LEFT JOIN grants g ON g.id=t.grant_id
-                 WHERE {WHERE} GROUP BY g.code ORDER BY amount DESC"""),
+                 WHERE {WHERE} GROUP BY g.code ORDER BY amount DESC""", args),
         "by_term": rows(f"""SELECT t.cal_year, t.semester, COUNT(*) uses,
                     ROUND(SUM(t.total),2) amount
                  FROM transactions t WHERE {WHERE} AND t.cal_year IS NOT NULL
                  GROUP BY t.cal_year, t.semester
-                 ORDER BY t.cal_year, """ + SPAN.sql_order("t.semester")),
+                 ORDER BY t.cal_year, """ + SPAN.sql_order("t.semester"), args),
         "by_instrument_person": rows(f"""SELECT t.item AS instrument,
                     COALESCE(p.display_name,'(unattributed)') person,
                     COUNT(*) uses, ROUND(SUM(t.total),2) amount
                  FROM transactions t LEFT JOIN people p ON p.id=t.person_id
-                 WHERE {WHERE} GROUP BY t.item, p.display_name ORDER BY amount DESC"""),
+                 WHERE {WHERE} GROUP BY t.item, p.display_name ORDER BY amount DESC""", args),
         "rows": rows(f"""SELECT t.order_no, t.item AS instrument, t.vendor,
                     COALESCE(p.display_name, '—') person, COALESCE(g.code,'—') grant_code,
                     t.date_ordered, t.cal_year, t.semester, t.total, t.source
                  FROM transactions t LEFT JOIN people p ON p.id=t.person_id
                  LEFT JOIN grants g ON g.id=t.grant_id
-                 WHERE {WHERE} ORDER BY t.date_ordered DESC NULLS LAST"""),
+                 WHERE {WHERE} ORDER BY t.date_ordered DESC NULLS LAST""", args),
     }
 
 
@@ -3974,7 +4523,7 @@ ROUTES_GET = {
     "/api/analysis": lambda q: api_analysis(q.get("basis", ["fiscal"])[0],
                                             q.get("year", [None])[0],
                                             q.get("grant", ["all"])[0]),
-    "/api/corefac": lambda q: api_corefac(),
+    "/api/corefac": lambda q: api_corefac(q.get("grant", ["all"])[0]),
     "/api/travel": lambda q: api_travel(),
     "/api/routing": lambda q: api_routing(q.get("category", [None])[0],
                                           float(q.get("amount", ["0"])[0] or 0)),
@@ -3982,6 +4531,7 @@ ROUTES_GET = {
     "/api/build": lambda q: {"build": build_id(), "git": git_status()},
     "/api/git": lambda q: api_git(),
     "/api/repo/privacy": lambda q: repo_privacy(),
+    "/api/pos": lambda q: api_pos(),
     "/api/snapshots": lambda q: api_snapshots(),
     "/api/sources": lambda q: api_sources(),
     "/api/audit": lambda q: api_audit(q.get("fund", [None])[0]),
@@ -4014,6 +4564,11 @@ ROUTES_POST = {
     "/api/issues/dismiss": write_issue_dismiss,
     "/api/calendar": write_calendar,
     "/api/runway/tracked": write_runway_tracked,
+    "/api/po": write_po,
+    "/api/po/remove": remove_po,
+    "/api/po/money": write_po_money,
+    "/api/po/money/remove": remove_po_money,
+    "/api/po/ignore": write_po_ignore,
     "/api/scenario": write_scenario,
     "/api/git/commit": write_git_commit,
     "/api/repo/check": check_repo_public,
@@ -4101,6 +4656,28 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(500, {"error": str(e)})
 
 
+def db_predates_schema():
+    """True when this machine's database was built from a different db/schema.sql.
+
+    The database never syncs between machines - each builds its own - so a schema change
+    arrives as code long before it reaches the database sitting next to it. Reading a
+    table that the build has not heard of fails at the point of use, which reaches you as
+    a tab that will not draw rather than as anything about the schema.
+
+    A database built before this check existed has no `db_build` at all; that counts as
+    out of date too, since there is no way to tell what it was built from.
+    """
+    want = SETTINGS.schema_hash()
+    if not want:
+        return False                       # no schema file to compare against
+    try:
+        with db() as cx:
+            got = cx.execute("SELECT schema_hash FROM db_build WHERE id=1").fetchone()
+    except sqlite3.Error:
+        return True
+    return not got or got["schema_hash"] != want
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8000)
@@ -4109,6 +4686,20 @@ def main():
     if not os.path.exists(DB):
         print(f"no database at {DB} yet - building it...")
         do_reimport()
+    elif db_predates_schema():
+        print("db/schema.sql has changed since this machine built its database"
+              " - rebuilding it...")
+        r = do_reimport()
+        if not r["ok"]:
+            print(r["stderr"] or "the rebuild failed", file=sys.stderr)
+            print("serving the old database anyway; expect tabs that will not draw",
+                  file=sys.stderr)
+        elif db_predates_schema():
+            # the two sides disagree about the fingerprint rather than about the schema,
+            # so say so once instead of rebuilding on every launch from here on
+            print("warning: the rebuild left the schema stamp unchanged - the check in"
+                  " db_predates_schema() and the stamp written by etl/extract.py have"
+                  " drifted apart", file=sys.stderr)
     url = f"http://localhost:{a.port}"
     print(f"{app_settings()['lab_name']} grants management -> {url}   (ctrl-C to stop)")
     # a Codespace has no browser to open, and its port is forwarded for you

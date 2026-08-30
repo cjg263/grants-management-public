@@ -33,6 +33,13 @@ def SEM_MONTHS():
 # Vendor tabs label rows with their own product types ("Primers", "Sanger", "gBlock").
 # Those are not budget categories - map each vendor onto the category the lab budgets in,
 # and keep the vendor's own label in transactions.vendor_category.
+# A blanket PO has two sides in the order log, told apart by category: lines in
+# PO_CATEGORY put money ON the PO, every other line carrying the number draws it down.
+# serve.py:api_pos splits it the same way; the two must agree or the app and the issue
+# list would disagree about the same PO.
+PO_CATEGORY = "Purchase Order"
+PO_LEDGER = "('canonical','vendor_detail')"
+
 VENDOR_CATEGORY = {
     "Twist Orders": "DNA Synthesis",
     "IDT Orders": "DNA Synthesis",
@@ -345,6 +352,14 @@ class Loader:
             os.remove(db_path)
         self.cx = sqlite3.connect(db_path)
         self.cx.executescript(open(os.path.join(ROOT, "db", "schema.sql")).read())
+        # Record which schema this copy was built from. serve.py checks it at launch, so a
+        # schema change that arrives by `git pull` is rebuilt for rather than surfacing as
+        # a tab that will not draw. See `db_build` in db/schema.sql.
+        self.cx.execute("INSERT OR REPLACE INTO db_build (id,schema_hash,built_at) "
+                        "VALUES(1,?,?)",
+                        (SETTINGS.schema_hash(),
+                         dt.datetime.now().isoformat(timespec="seconds")))
+        self.cx.commit()
         self.alias = {}       # lowercase alias -> person_id
         self.grant_by_code = {}
         self.cats = set()
@@ -655,6 +670,166 @@ class Loader:
             self.grant_by_code[code] = gid
             self.pool_codes.add(code)
         self.cx.commit()
+
+    def load_blanket_pos(self, path):
+        """Blanket purchase orders - a ceiling agreed with one vendor, drawn down over time.
+
+        Only the arrangement is stored. What has been authorised comes from the order log
+        (one line per top-up, carrying the PO number) and what has been billed is
+        estimated from the statements, so neither is duplicated here - see the notes on
+        `blanket_pos` in db/schema.sql. The exception is `increases`: money added to a PO
+        that never reached the order log, which nothing else can know about.
+        """
+        if not os.path.exists(path):
+            return
+        try:
+            cfg = json.load(open(path))
+        except ValueError:
+            self.issue("error", "purchase orders", os.path.basename(path),
+                       "could not be read as JSON; blanket POs were skipped")
+            return
+        n = 0
+        for po in (cfg.get("pos") or []):
+            num = txt(po.get("po_number"))
+            if not num:
+                continue
+            code = txt(po.get("grant_code")) or None
+            if code and code not in self.grant_by_code:
+                self.issue("warning", "purchase orders", num,
+                           f"draws on {code!r}, which is not a funding source the app knows")
+            self.cx.execute(
+                """INSERT OR REPLACE INTO blanket_pos
+                   (po_number,vendor,grant_code,opened,expires,limit_override,
+                    charged_override,status,notes,source)
+                   VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                (num, txt(po.get("vendor")), code,
+                 po.get("opened") or None, po.get("expires") or None,
+                 float(po["limit"]) if po.get("limit") not in (None, "") else None,
+                 float(po["charged"]) if po.get("charged") not in (None, "") else None,
+                 "closed" if po.get("status") == "closed" else "open",
+                 po.get("notes"), po.get("source") or "app"))
+            self.load_po_increases(num, po.get("increases"))
+            n += 1
+        self.cx.commit()
+        if n:
+            self.issue("info", "purchase orders", "etl/blanket_pos.json",
+                       f"{n} blanket purchase order(s) on file")
+
+    def load_po_increases(self, num, increases):
+        """Money added to a PO that never reached the order log. Added to its ceiling.
+
+        An increase is part of the PO it belongs to, not a PO in its own right, so it is
+        not counted towards what the file reports having loaded.
+        """
+        used, pending = set(), []
+        for inc in (increases or []):
+            try:
+                amt = float(inc.get("amount"))
+            except (TypeError, ValueError):
+                self.issue("warning", "purchase orders", num,
+                           f"an entry under `increases` has no readable amount "
+                           f"({inc.get('amount')!r}); it was skipped")
+                continue
+            # The app writes `seq`; a hand-edited file may not. Honour the ones on file so
+            # they keep pointing at the same entry, and number the rest around them.
+            try:
+                seq = int(inc["seq"])
+            except (KeyError, TypeError, ValueError):
+                seq = None
+            if seq is None or seq in used:
+                seq = None
+            else:
+                used.add(seq)
+            pending.append((seq, inc, amt))
+        nxt = 1
+        for seq, inc, amt in pending:
+            if seq is None:
+                while nxt in used:
+                    nxt += 1
+                seq = nxt
+                used.add(seq)
+            self.cx.execute(
+                "INSERT OR REPLACE INTO po_increases (po_number,seq,dated,amount,note) "
+                "VALUES(?,?,?,?,?)",
+                (num, seq, txt(inc.get("dated")) or None,
+                 amt, txt(inc.get("note")) or None))
+
+    def check_blanket_pos(self):
+        """Flag a PO that is over its ceiling, nearly spent, or lapsed while still open."""
+        today = dt.date.today().isoformat()
+        for r in self.cx.execute(
+                """SELECT po_number, vendor, grant_code, expires, status, limit_override
+                     FROM blanket_pos"""):
+            num, vendor, code, expires, status, lim = r
+            if lim is None:
+                lim = self.cx.execute(
+                    f"SELECT COALESCE(SUM(total),0) FROM transactions WHERE po_number=? "
+                    f"AND ledger_role IN {PO_LEDGER} AND category = ?",
+                    (num, PO_CATEGORY)).fetchone()[0]
+            # money added by hand sits on top of the base ceiling, whichever it came from
+            added = self.cx.execute(
+                "SELECT COALESCE(SUM(amount),0) FROM po_increases WHERE po_number=?",
+                (num,)).fetchone()[0]
+            if not (lim or 0) and not added:
+                self.issue("warning", "purchase orders", num,
+                           f"{vendor or 'this PO'} has no ceiling: nothing in the order log "
+                           f"carries {num!r}, no limit was entered and nothing has been "
+                           f"added to it, so nothing can be drawn down against it")
+            drawn = self.cx.execute(
+                f"SELECT COALESCE(SUM(total),0) FROM transactions WHERE po_number=? "
+                f"AND ledger_role IN {PO_LEDGER} AND (category IS NULL OR category <> ?)",
+                (num, PO_CATEGORY)).fetchone()[0]
+            ceiling = (lim or 0) + (added or 0)
+            if ceiling and drawn > ceiling + 0.005:
+                self.issue("warning", "purchase orders", num,
+                           f"{vendor or 'this PO'} is over its ceiling: ${drawn:,.2f} charged "
+                           f"against ${ceiling:,.2f} authorised")
+            self.check_po_increases(num, vendor)
+            if status == "open" and expires and expires < today:
+                self.issue("warning", "purchase orders", num,
+                           f"{vendor or 'this PO'} lapsed on {expires} but is still marked open")
+            # a PO whose orders land on a different fund than the one it is filed under
+            if code:
+                other = self.cx.execute(
+                    """SELECT DISTINCT g.code FROM transactions t JOIN grants g ON g.id=t.grant_id
+                        WHERE t.po_number=? AND t.ledger_role='canonical' AND g.code<>?""",
+                    (num, code)).fetchall()
+                if other:
+                    self.issue("warning", "purchase orders", num,
+                               f"filed against {code} but has order lines on "
+                               + ", ".join(o[0] for o in other))
+
+    def check_po_increases(self, num, vendor):
+        """Flag money added by hand that the order log looks to have recorded as well.
+
+        An increase is entered precisely because the order log did not catch the top-up.
+        If a line for the same amount later turns up on the PO anyway, the ceiling has
+        been raised twice for one addition. Neither figure can be known to be the
+        duplicate, so both are left alone and the clash is reported.
+        """
+        lines = self.cx.execute(
+            "SELECT date_ordered, ROUND(total,2) FROM transactions "
+            "WHERE po_number=? AND ledger_role='canonical'", (num,)).fetchall()
+        for dated, amount in self.cx.execute(
+                "SELECT dated, amount FROM po_increases WHERE po_number=? ORDER BY seq",
+                (num,)):
+            a, when = round(amount or 0, 2), SPAN.parse_iso(dated)
+            for d, total in lines:
+                if total != a:
+                    continue
+                # undated on either side: the amounts alone are enough to be worth saying
+                other = SPAN.parse_iso(d)
+                if when and other and abs((other - when).days) > 45:
+                    continue
+                self.issue("warning", "purchase orders", num,
+                           f"${a:,.2f} was added to {vendor or 'this PO'} by hand"
+                           + (f" on {dated}" if dated else "")
+                           + f", and the order log also carries a ${a:,.2f} line on it"
+                           + (f" dated {d}" if d else "")
+                           + ". If those are the same top-up, the ceiling counts it twice"
+                             " - remove the added entry on the POs tab and let the order"
+                             " log carry it.")
+                break
 
     def drop_retired_categories(self):
         """Categories that were removed by hand. Nothing should reference them any more."""
@@ -2611,6 +2786,8 @@ def main():
     # after the grants exist, since a rate may be restricted to one of them
     L.load_supply_rates(os.path.join(ROOT, "etl/supply_rates.json"))
     L.load_grant_budgets(os.path.join(ROOT, "etl/grant_budgets.json"))
+    # after the grants, since a PO says which fund it draws on
+    L.load_blanket_pos(os.path.join(ROOT, "etl/blanket_pos.json"))
     if gwb is not None:
         L.load_transactions(gwb, "General Expenses", "General Expenses", ledger_role="mirror")
     if owb is not None:
@@ -2683,6 +2860,7 @@ def main():
     L.check_person_dates()
     L.drop_retired_categories()
     L.check_person_month_sources()
+    L.check_blanket_pos()
     L.check_equipment()
     L.check_order_lines()
     L.check_admin_coverage()
@@ -2704,6 +2882,7 @@ def main():
           f"  ({q('SELECT COUNT(*) FROM grants WHERE unit="person_months"')} in person-months)")
     print(f"  funding runs     {q('SELECT COUNT(DISTINCT span_id) FROM effort WHERE span_id IS NOT NULL')}"
           f"  ({q('SELECT COUNT(*) FROM effort WHERE span_id IS NOT NULL')} semester slices)")
+    print(f"  blanket POs      {q('SELECT COUNT(*) FROM blanket_pos')}")
     print(f"  supply rates     {q('SELECT COUNT(*) FROM supply_rates')}")
     print(f"  year budgets     {q('SELECT COUNT(*) FROM grant_budgets')}")
     print(f"  salary rows      {q('SELECT COUNT(*) FROM person_salary')}")

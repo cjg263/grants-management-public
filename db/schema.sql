@@ -13,6 +13,8 @@ DROP TABLE IF EXISTS issues;
 DROP TABLE IF EXISTS admin_charges;
 DROP TABLE IF EXISTS admin_files;
 DROP TABLE IF EXISTS supply_rates;
+DROP TABLE IF EXISTS po_increases;
+DROP TABLE IF EXISTS blanket_pos;
 DROP TABLE IF EXISTS cell_flags;
 DROP TABLE IF EXISTS grant_budgets;
 DROP TABLE IF EXISTS effort;
@@ -28,6 +30,24 @@ DROP TABLE IF EXISTS grant_years;
 DROP TABLE IF EXISTS grants;
 DROP TABLE IF EXISTS people;
 DROP TABLE IF EXISTS categories;
+DROP TABLE IF EXISTS db_build;
+
+-- ---------- what this copy was built from ----------
+--
+-- The database is derived data: it is rebuilt from the .xlsx snapshots plus etl/*.json,
+-- and each machine keeps its own copy outside iCloud so two machines never write to one
+-- synced file. The cost of that is a schema change being easy to miss - `git pull` brings
+-- a new table, this machine's database is still the old shape, and the first sign of it
+-- is a tab that will not draw ("no such table: ...").
+--
+-- So the build stamps the fingerprint of THIS FILE here, and serve.py compares it against
+-- the file on disk at launch. When they differ the database predates the schema and is
+-- rebuilt before anything is served, which turns that failure into a pause at startup.
+CREATE TABLE db_build (
+  id           INTEGER PRIMARY KEY CHECK (id = 1),  -- one row, ever
+  schema_hash  TEXT,      -- of db/schema.sql, as etl/settings.py:schema_hash() computes it
+  built_at     TEXT       -- ISO timestamp, so `built_at` answers "how old is this copy?"
+);
 
 -- ---------- reference ----------
 CREATE TABLE categories (
@@ -354,6 +374,64 @@ CREATE TABLE equipment_assignments (
   PRIMARY KEY (equipment_id, fiscal_year, grant_code)
 );
 CREATE INDEX idx_eqa_year ON equipment_assignments(fiscal_year);
+
+-- A blanket purchase order: an arrangement with one vendor to charge the lab's account up
+-- to an agreed ceiling, drawn down over months rather than spent in one order.
+--
+-- Two figures matter and they come from different places, which is the whole reason this
+-- table exists rather than being derived on the fly:
+--
+--   AUTHORISED is the ceiling, and it is an ENCUMBRANCE: the order log records setting a
+--     PO up and topping it up as lines in the `Purchase Order` category carrying the PO
+--     number, so it is the sum of those lines unless a figure is entered here instead.
+--     Money added to the PO that never reached the order log is recorded in
+--     `po_increases` and added on top; see that table.
+--   CHARGED is what has been drawn against it: every OTHER line carrying the number,
+--     across New Orders and the vendor tabs. A real figure, not a guess.
+--   The university's statements do NOT carry a PO number, so matching them by supplier
+--     and date is now only a CROSS-CHECK against the order log - it no longer feeds
+--     CHARGED. That comparison is honest but approximate, and
+--     `charged_override` is how a real figure from the vendor or the finance office
+--     replaces it.
+CREATE TABLE blanket_pos (
+  id            INTEGER PRIMARY KEY,
+  po_number     TEXT NOT NULL UNIQUE,   -- matches transactions.po_number
+  vendor        TEXT,
+  grant_code    TEXT,                   -- the fund it draws on
+  opened        TEXT,                   -- ISO date it was set up
+  expires       TEXT,                   -- ISO date it lapses; NULL = open-ended
+  -- set to override what the order log says the ceiling is
+  limit_override   REAL,
+  -- set to override the estimate from the statements
+  charged_override REAL,
+  status        TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','closed')),
+  notes         TEXT,
+  source        TEXT                    -- 'app' | 'orders': how the app learned of it
+);
+CREATE INDEX idx_po_number ON blanket_pos(po_number);
+
+-- Money added to a blanket PO after it was set up.
+--
+-- Normally a top-up reaches the app on its own: purchasing raises the ceiling, an order
+-- line carrying the PO number appears in the log, and the sum goes up. This table is for
+-- when it does not - the ceiling is raised by a phone call or an email and nothing lands
+-- in the order log. Each row is one such addition, and it is ADDED to the base ceiling
+-- (the order log's sum, or `blanket_pos.limit_override` when one is set) rather than
+-- replacing it.
+--
+-- The risk this table carries is double counting: an increase entered here that later
+-- shows up in the order log too would be counted twice. Nothing can detect that with
+-- certainty, so the app looks for order lines of the same amount near the same date and
+-- says so, rather than silently picking one.
+CREATE TABLE po_increases (
+  po_number  TEXT NOT NULL,        -- matches blanket_pos.po_number
+  seq        INTEGER NOT NULL,     -- stable within a PO; how one is edited or removed
+  dated      TEXT,                 -- ISO date the money was added; NULL = undated
+  amount     REAL NOT NULL,
+  note       TEXT,
+  PRIMARY KEY (po_number, seq)
+);
+CREATE INDEX idx_po_inc_number ON po_increases(po_number);
 
 CREATE TABLE cell_flags (
   person_id      INTEGER NOT NULL REFERENCES people(id),

@@ -1,0 +1,9 @@
+{
+  "_comment": "Blanket purchase orders: an arrangement with one vendor to charge your account up to an agreed ceiling, drawn down over months. Added and edited on the POs tab.",
+  "pos": [],
+  "_pos_note": "One entry per PO. `po_number` must match the PO# your order log uses, since that is how the top-ups are found. Optional overrides: `limit` replaces the ceiling the order log implies, `charged` replaces the estimate taken from your statements.",
+  "_increases_note": "`increases` is money added to a PO after it was set up that the order log never saw - purchasing raised the ceiling by phone or email and no order line appeared. Each entry is {seq, dated, amount, note} and is ADDED to the ceiling rather than replacing it. Added with + Money on the POs tab.",
+  "_charged_note": "Statements do not normally carry a PO number, so what has been billed against a PO can only be estimated - from the supplier, the fund, and the dates the PO was open. Enter a real figure when you have one.",
+  "ignore_po_numbers": [],
+  "_ignore_note": "Values in the PO# column that are not purchase orders - a purchasing card, a charge string, a placeholder."
+}

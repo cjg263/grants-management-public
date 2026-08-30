@@ -74,6 +74,10 @@ tbody tr:hover{background:var(--page)}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
 .bar{height:9px;border-radius:4px;background:var(--grid);overflow:hidden;min-width:52px}
 .bar > i{display:block;height:100%;border-radius:4px}
+/* two segments end to end: what has been charged, then what is committed and unspent.
+   The bar already clips to its own rounded corners, so the segments stay square. */
+.bar.stack{display:flex}
+.bar.stack > i{flex:0 0 auto;border-radius:0}
 input,select{font:inherit;padding:6px 9px;border:1px solid var(--ring);border-radius:7px;
   background:var(--surface);color:var(--ink)}
 input:focus,select:focus{outline:2px solid var(--s1);outline-offset:-1px}
@@ -227,8 +231,8 @@ svg{display:block;max-width:100%}
   <section id="v-supplies"></section>
   <section id="v-analysis"></section>
   <section id="v-equipment"></section>
-  <section id="v-corefac"></section>
   <section id="v-travel"></section>
+  <section id="v-pos"></section>
   <section id="v-orders"></section>
   <section id="v-audit"></section>
   <section id="v-issues"></section>
@@ -638,7 +642,8 @@ function hbars(items,{fmt=money,color="var(--seq-450)"}={}){
 /* ================= VIEWS ================= */
 const VIEWS=[["overview","Overview"],["grants","Grants"],["people","People"],
              ["runway","Runway"],["charge","Where to charge"],["supplies","Supplies"],["analysis","Analysis"],
-             ["equipment","Equipment"],["corefac","Core facilities"],["travel","Travel and events"],["orders","Orders"],
+             ["equipment","Equipment"],["travel","Travel and events"],
+             ["pos","POs"],["orders","Orders"],
              ["audit","Audit"],["issues","Data issues"]];
 let cur="overview";
 // No render cache. It used to keep both the HTML and the click handlers, and those
@@ -752,15 +757,31 @@ BUILD.overview = async el => {
     <span class="muted">${esc(h[2])}. Balance ${money(g.balance)} · committed spending ${money(g.committed)}</span></div>`).join("")}`:""}
 
   <h2>Active grants</h2>
+  ${act.some(g=>g.po_outstanding) ? `<div class="legend" style="margin-bottom:8px">
+    <span><i class="dot" style="background:var(--seq-450)"></i>charged</span>
+    <span><i class="dot" style="background:var(--warn)"></i>of that, a PO ceiling not yet drawn</span>
+  </div>` : ""}
   <div class="card scroll"><table><thead><tr>
     <th>Grant</th><th>Code</th><th class="n">Award</th><th class="n">Spent</th>
     <th>Drawn down</th><th class="n">Balance</th><th class="n">Committed spending</th>
     <th class="n">Uncommitted</th><th>Health</th></tr></thead><tbody>
     ${act.map(g=>{const h=health(g); const pct=g.starting_balance? Math.min(100,g.spent/g.starting_balance*100):0;
+      // The bar SPLITS the spend rather than adding to it. Raising a PO logs its whole
+      // ceiling as spend on the day it is raised, so part of what this bar already showed
+      // is money nobody has drawn yet. Yellow is that part; blue is what has really been
+      // charged. Together they are exactly `spent`, which is why no total moves.
+      const enc = Math.min(g.po_outstanding||0, g.spent||0);
+      const epct = g.starting_balance ? Math.min(pct, enc/g.starting_balance*100) : 0;
+      const bpct = Math.max(0, pct - epct);
+      const bar = `<div class="bar${enc?" stack":""}" style="width:96px" title="${esc(
+        money(g.spent)+" spent of "+money(g.starting_balance)
+        + (enc ? " — "+money(enc)+" of that is a PO ceiling not yet drawn" : ""))}"
+        ><i style="width:${(enc?bpct:pct).toFixed(1)}%;background:${pct>100?"var(--crit)":"var(--seq-450)"}"></i>${
+        enc?`<i style="width:${epct.toFixed(1)}%;background:var(--warn)"></i>`:""}</div>`;
       return `<tr style="cursor:pointer" data-code="${esc(g.code)}">
       <td><b>${esc(g.name)}</b></td><td class="mono muted">${esc(g.code)}</td>
       <td class="n">${money(g.award_total)}</td><td class="n">${money(g.spent)}</td>
-      <td><div class="bar" style="width:96px"><i style="width:${pct.toFixed(1)}%;background:${pct>100?"var(--crit)":"var(--seq-450)"}"></i></div></td>
+      <td>${bar}</td>
       <td class="n" ${g.balance<0?'style="color:var(--crit);font-weight:640"':""}>${money(g.balance)}</td>
       <td class="n">${money(g.committed)}</td>
       <td class="n" ${g.uncommitted<0?'style="color:var(--crit);font-weight:640"':""}>${money(g.uncommitted)}</td>
@@ -1701,6 +1722,359 @@ BUILD.runway = async el => {
   });
 };
 
+/* ---- Blanket POs ---- */
+// A blanket PO is an arrangement with one vendor to charge the account up to a ceiling,
+// drawn down over months. Two figures matter and they come from different places, so the
+// tab is careful to say which is which: the ceiling is what the order log records being
+// put ON the PO, and what has been billed against it can only be estimated.
+BUILD.pos = async el => {
+  const d = await api("/api/pos");
+  const t = d.totals || {};
+  const open = (d.pos||[]).filter(p=>p.status==="open");
+  const closed = (d.pos||[]).filter(p=>p.status!=="open");
+  const sugg = (d.suggestions||[]).filter(s=>s.looks_blanket);
+
+  const bar = p => {
+    const pct = p.authorised ? Math.min(100, 100*p.charged/p.authorised) : 0;
+    const off = (p.off_fund||[]);
+    const col = p.remaining < 0 ? "crit" : pct >= 90 ? "serious" : pct >= 75 ? "warn" : "good";
+    const why = off.length
+      ? `${fmtPm(pct)}% used — ${money(p.off_fund_amount)} of it charged to `
+        + off.map(e=>`${e.fund} (${e.n} line${e.n===1?"":"s"})`).join(", ")
+        + `, not ${p.grant_code||"this PO's fund"}`
+      : `${fmtPm(pct)}% used`;
+    return `<div class="bar" style="width:110px" title="${esc(why)}"><i style="width:${
+      pct.toFixed(1)}%;background:var(--${col})"></i></div>`;
+  };
+  const row = p => `<tr class="porow" data-po="${esc(p.po_number)}" style="cursor:pointer">
+    <td><span class="mono">${esc(p.po_number)}</span></td>
+    <td><b>${esc(p.vendor||"—")}</b></td>
+    <td class="mono muted" style="font-size:11px">${esc(p.grant_code||"—")}</td>
+    <td class="n" title="${esc(poBasis(p))}${p.money_clashes
+      ? ` · ${p.money_clashes} addition(s) may also be in the order log — open the PO`:""}">${money(p.authorised)}</td>
+    <td class="n" title="${esc(poCharge(p))}">${money(p.charged)}</td>
+    <td class="n" ${p.remaining<0?'style="color:var(--crit);font-weight:640"':""}>${money(p.remaining)}</td>
+    <td>${bar(p)}</td>
+    <td>${p.expires?`<span class="muted" style="font-size:11px">to ${esc(p.expires)}</span>`:""}</td>
+    <td style="white-space:nowrap"><button class="btn" data-moneypo="${esc(p.po_number)}"
+      title="the PO was topped up and no order line appeared for it">+ Money</button>
+      <button class="btn" data-editpo="${esc(p.po_number)}">Edit</button></td>
+  </tr>`;
+
+  el.innerHTML = `
+  ${!d.pos.length ? `<div class="card" style="padding:18px">
+    <div class="lab">No blanket POs yet</div>
+    <p class="muted" style="margin:8px 0 0">A blanket PO is an arrangement with one vendor to
+    charge your account up to an agreed amount, drawn down over months rather than spent in one
+    order. Add one with <b>+ Add a PO</b>${sugg.length?`, or take one of the
+    ${sugg.length} the order log already looks like it has`:""}.</p>
+    <div style="margin-top:12px"><button class="btn" id="addpo">+ Add a PO</button></div>
+  </div>` : `
+  <h2>Blanket purchase orders
+    <span style="float:right;text-transform:none;letter-spacing:0">
+      <button class="btn" id="addpo">+ Add a PO</button></span></h2>
+  <div class="grid tiles" style="margin-bottom:14px">
+    ${[["On the books", String(t.count||0), `${t.open||0} open`],
+       ["Authorised", money(t.authorised),
+        t.added ? `the ceilings, added up · ${money(t.added)} of it added by hand`
+                : "the ceilings, added up"],
+       ["Charged", money(t.charged), d.has_statements?"mostly estimated":"nothing to estimate from"],
+       ["Left to draw", money(t.remaining), "before a top-up is needed"]]
+      .map(([l,v,sub])=>`<div class="card tile"><div class="lab">${l}</div>
+        <div class="val" style="font-size:21px" ${String(v).startsWith("-")?'style="color:var(--crit)"':""}>${v}</div>
+        <div class="sub">${esc(sub)}</div></div>`).join("")}
+  </div>
+  <div class="card scroll"><table><thead><tr>
+    <th>PO</th><th>Vendor</th><th>Fund</th><th class="n">Authorised</th><th class="n">Charged</th>
+    <th class="n">Remaining</th><th>Drawn down</th><th></th><th></th></tr></thead>
+    <tbody>${open.map(row).join("")}</tbody></table></div>
+  ${closed.length?`<h2>Closed</h2><div class="card scroll"><table><thead><tr>
+    <th>PO</th><th>Vendor</th><th>Fund</th><th class="n">Authorised</th><th class="n">Charged</th>
+    <th class="n">Remaining</th><th>Drawn down</th><th></th><th></th></tr></thead>
+    <tbody>${closed.map(row).join("")}</tbody></table></div>`:""}
+`}
+
+  ${sugg.length?`<h2>Looks like a blanket PO ${d.pos.length?"":""}
+    <span class="muted" style="text-transform:none;letter-spacing:0">— in your order log, not on the list</span></h2>
+  <div class="card scroll"><table><thead><tr><th>PO</th><th>Vendor</th><th class="n">Orders</th>
+    <th class="n">Total</th><th>Over</th><th>Fund</th><th></th></tr></thead><tbody>
+    ${sugg.map(s=>`<tr><td class="mono">${esc(s.po_number)}</td><td>${esc(s.vendor||"—")}</td>
+      <td class="n">${s.orders}</td><td class="n">${money(s.amount)}</td>
+      <td class="muted">${esc(s.first)} → ${esc(s.last)}</td>
+      <td class="mono muted" style="font-size:11px">${esc(s.fund||"—")}</td>
+      <td><button class="btn" data-addpo="${esc(s.po_number)}">Add</button>
+          <button class="xbtn" data-ignorepo="${esc(s.po_number)}"
+            title="not a purchase order — stop suggesting it">Not a PO</button></td></tr>`).join("")}
+  </tbody></table>
+  <p class="muted" style="font-size:12px;margin:9px 0 0">One vendor, topped up more than once,
+  spread over months — the shape of a blanket PO. Adding one fills in what the order log already
+  knows.</p></div>`:""}
+`;
+
+  remember("pos", el, root => {
+    const add=$("#addpo",root); if(add) add.onclick=()=>editPO(null,d);
+    $$("[data-editpo]",root).forEach(b=>b.onclick=e=>{
+      e.stopPropagation();
+      editPO((d.pos||[]).find(p=>p.po_number===b.dataset.editpo), d);
+    });
+    $$("[data-moneypo]",root).forEach(b=>b.onclick=e=>{
+      e.stopPropagation();
+      addPOMoney((d.pos||[]).find(p=>p.po_number===b.dataset.moneypo));
+    });
+    $$("[data-addpo]",root).forEach(b=>b.onclick=()=>{
+      const s=(d.suggestions||[]).find(x=>x.po_number===b.dataset.addpo);
+      editPO({po_number:s.po_number, vendor:s.vendor, grant_code:s.fund,
+              opened:s.first, status:"open", _new:true}, d);
+    });
+    $$("[data-ignorepo]",root).forEach(b=>b.onclick=async ()=>{
+      try{
+        const r=await api("/api/po/ignore",{po_number:b.dataset.ignorepo});
+        if(r?.error) throw new Error(r.error);
+        toast("Saved · "+r.saved_note); await render("pos");
+      }catch(e){ reportError(e.message||e,"po-ignore",e.stack); }
+    });
+    $$(".porow",root).forEach(tr=>tr.onclick=()=>showPO(
+      (d.pos||[]).find(p=>p.po_number===tr.dataset.po), d));
+  });
+};
+
+// What a PO is made of: the top-ups that raised its ceiling, and the charges the estimate
+// counted against it. Shown because an estimate you cannot inspect is not worth much.
+function showPO(p, d){
+  if(!p) return;
+  const hasStatements = !!(d && d.has_statements);
+  dialog(`${p.po_number} — ${p.vendor||"blanket PO"}`, `
+    <div class="grid tiles">
+      ${[["Authorised",money(p.authorised), poBasis(p)],
+         ["Charged",money(p.charged), poCharge(p)],
+         ["Remaining",money(p.remaining), p.used_pct!=null?`${fmtPm(p.used_pct)}% used`:"—"]]
+        .map(([l,v,sub])=>`<div class="card tile"><div class="lab">${l}</div>
+          <div class="val" style="font-size:19px" ${String(v).startsWith("-")?'style="color:var(--crit)"':""}>${v}</div>
+          <div class="sub">${esc(sub)}</div></div>`).join("")}
+    </div>
+    <h3 style="margin:4px 0 0;font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--ink2)">
+      Put on the PO</h3>
+    <div class="card scroll" style="padding:0;margin:0"><table style="width:100%">
+      <thead><tr><th>Date</th><th>Item</th><th>Fund</th><th class="n">Amount</th></tr></thead>
+      <tbody>${(p.topups||[]).map(t=>`<tr><td>${esc(t.date_ordered||"—")}</td>
+        <td>${esc(t.item||"")}</td><td class="mono muted" style="font-size:11px">${esc(t.fund||"")}</td>
+        <td class="n">${money(t.amount)}</td></tr>`).join("")
+        || `<tr><td colspan="4" class="muted">Nothing in the order log carries this number.</td></tr>`}
+      ${p.limit_override!=null?`<tr><td colspan="3"><b>Ceiling you entered</b>
+        <span class="muted">— replaces what the order log implies${p.authorised_from_log
+          ?` (${money(p.authorised_from_log)})`:""}</span></td>
+        <td class="n"><b>${money(p.limit_override)}</b></td></tr>`:""}
+      </tbody></table></div>
+
+    <h3 style="margin:4px 0 0;font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--ink2)">
+      Added since <span class="muted" style="text-transform:none;letter-spacing:0">— money the order log never saw</span>
+      <span style="float:right;text-transform:none;letter-spacing:0">
+        <button class="btn" id="po_addmoney">+ Add money</button></span></h3>
+    ${(p.increases||[]).length ? `<div class="card scroll" style="padding:0;margin:0">
+      <table style="width:100%"><thead><tr><th>Date</th><th>Why</th><th class="n">Amount</th>
+        <th></th></tr></thead><tbody>
+      ${(p.increases||[]).map(i=>`<tr><td>${esc(i.dated||"undated")}</td>
+        <td>${esc(i.note||"")}${i.clashes_with?` <b style="color:var(--crit)" title="The order log carries a line of this amount on this PO too${i.clashes_with!=="?"?`, dated ${esc(i.clashes_with)}`:""}. If that is the same top-up, the ceiling counts it twice.">also in the order log?</b>`:""}</td>
+        <td class="n">${money(i.amount)}</td>
+        <td style="white-space:nowrap"><button class="btn" data-editmoney="${i.seq}">Edit</button>
+          <button class="xbtn" data-delmoney="${i.seq}" title="take it back off the ceiling">×</button></td>
+      </tr>`).join("")}
+      <tr><td colspan="2"><b>Ceiling</b> <span class="muted">— ${money(p.authorised_base)} base
+        + ${money(p.added)} added</span></td><td class="n"><b>${money(p.authorised)}</b></td>
+        <td></td></tr>
+      </tbody></table></div>
+      ${p.money_clashes ? `<div class="warnbox"><b>■ ${p.money_clashes} addition(s) may already be
+        in the order log</b><br><span class="muted">Money is added by hand precisely because the
+        order log did not catch the top-up. These match an order line on this PO by amount and
+        date, so either the log caught it after all — in which case remove the entry here and let
+        the log carry it — or the vendor genuinely billed the same figure twice. The app cannot
+        tell which, so it counts both and says so.</span></div>` : ""}`
+      : `<p class="muted" style="font-size:12px;margin:0">Nothing added by hand. The ceiling is
+         ${p.limit_override!=null?"the figure you entered":"whatever the order log records above"}.
+         Use <b>+ Add money</b> when purchasing raises the PO and no order line appears for it.</p>`}
+    <h3 style="margin:4px 0 0;font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--ink2)">
+      Drawn against it <span class="muted" style="text-transform:none;letter-spacing:0">${
+        p.charged_source==="entered"
+          ? `— ${money(p.charged_from_log)} in the order log, overridden by ${money(p.charged_override)}`
+          : `— ${p.draw_count} order line${p.draw_count===1?"":"s"}`}</span></h3>
+    <div class="card scroll" style="padding:0;margin:0;max-height:240px">
+      <table style="width:100%"><thead><tr><th>Date</th><th>Item</th><th>From</th>
+        <th class="n">Amount</th></tr></thead><tbody>
+      ${(p.draws||[]).slice().reverse().map(x=>`<tr><td>${esc(x.date_ordered||"—")}</td>
+        <td>${esc(x.item||"")}</td>
+        <td class="mono muted" style="font-size:11px">${esc(x.source||"")}</td>
+        <td class="n">${money(x.amount)}</td></tr>`).join("")
+        || `<tr><td colspan="4" class="muted">Nothing has been charged to this PO yet.</td></tr>`}
+      </tbody></table></div>
+
+    ${hasStatements ? `
+      <h3 style="margin:4px 0 0;font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--ink2)">
+        The university's side <span class="muted" style="text-transform:none;letter-spacing:0">— a cross-check</span></h3>
+      <div class="warnbox w" style="margin:0"><b>▲ ${money(p.charged_estimate)} billed vs
+        ${money(p.charged_from_log)} ordered</b><br>
+        <span class="muted">The statements carry no PO number, so this is every charge from
+        <b>${esc(p.vendor||"this supplier")}</b>${p.grant_code?` on <span class="mono">${esc(p.grant_code)}</span>`:""}
+        ${p.opened?`since ${esc(p.opened)}`:""}${p.expires?` and before ${esc(p.expires)}`:""} —
+        a one-off order from the same vendor outside this PO is in here too. It does not feed
+        <b>Charged</b> any more; it is here so a gap between what you ordered and what the
+        university billed is visible.${p.vendor_unmatched?` <b>Nothing in the statements is from
+        this vendor at all</b> — either none of it has been billed yet, or the name is spelled
+        differently there. Check it against a charge on the <b>Audit</b> tab, or add it to
+        <span class="mono">vendor_aliases</span> in <span class="mono">etl/audit.json</span>.`:""}</span></div>
+      <div class="card scroll" style="padding:0;margin:0;max-height:200px">
+        <table style="width:100%"><thead><tr><th>Date</th><th>Supplier</th><th>Line</th>
+          <th class="n">Amount</th></tr></thead><tbody>
+        ${(p.matched||[]).map(c=>`<tr><td>${esc(c.item_date||"")}</td>
+          <td>${esc(c.supplier||"")}</td><td class="muted">${esc(c.exp_type||"")}</td>
+          <td class="n">${money(c.amount)}</td></tr>`).join("")
+          || `<tr><td colspan="4" class="muted">No charges matched.</td></tr>`}
+        </tbody></table></div>
+      ${p.matched_charges > (p.matched||[]).length
+        ? `<p class="muted" style="font-size:12px;margin:0">Showing the last ${(p.matched||[]).length}
+           of ${p.matched_charges} matched charges.</p>` : ""}` : ""}
+    ${p.notes?`<p class="muted" style="font-size:12px;margin:0">${esc(p.notes)}</p>`:""}`,
+    null,
+    () => {
+      // nothing here is edited in place, so the primary button closes rather than saves
+      const sv=$("#dsave"); if(sv){ sv.textContent="Close";
+        sv.onclick=ev=>{ ev.preventDefault(); DLG.close(); }; }
+      const add=$("#po_addmoney"); if(add) add.onclick=ev=>{ ev.preventDefault(); addPOMoney(p); };
+      $$("[data-editmoney]").forEach(b=>b.onclick=ev=>{ ev.preventDefault();
+        addPOMoney(p, (p.increases||[]).find(i=>String(i.seq)===b.dataset.editmoney)); });
+      $$("[data-delmoney]").forEach(b=>b.onclick=async ev=>{ ev.preventDefault();
+        const i=(p.increases||[]).find(x=>String(x.seq)===b.dataset.delmoney);
+        if(!confirm(`Take ${money(i.amount)} back off ${p.po_number}? Its ceiling drops by that much.`)) return;
+        try{
+          const r=await api("/api/po/money/remove",{po_number:p.po_number, seq:i.seq});
+          if(r?.error) throw new Error(r.error);
+          DLG.close(); toast("Saved · "+r.saved_note); await render("pos");
+        }catch(e){ reportError(e.message||e,"po-money-remove",e.stack); }
+      });
+    });
+}
+
+// Where a PO's ceiling came from, in the fewest words that stay true.
+function poBasis(p){
+  const base = p.limit_override!=null ? "a figure you entered"
+             : `${p.topup_count} top-up${p.topup_count===1?"":"s"}`;
+  return p.added ? `${base} + ${money(p.added)} added` : base;
+}
+
+// Where a Charged figure came from. The column prints the number alone, so this is what
+// tells you whether it was drawn from the order log or typed in.
+function poCharge(p){
+  if(p.charged_source === "entered") return "a figure you entered";
+  return p.draw_count
+    ? `${p.draw_count} order line${p.draw_count===1?"":"s"} carrying this PO number`
+    : "nothing in the order log has been charged to this PO yet";
+}
+
+// Money added to a PO after it was set up. Kept separate from Edit because it is a
+// different act: Edit corrects what the PO is, this records something that happened to it.
+function addPOMoney(p, inc){
+  const isNew = !inc;
+  const i = inc || {};
+  dialog(isNew ? `Add money to ${p.po_number}` : `Edit an addition to ${p.po_number}`, `
+    <div class="row">
+      <div style="flex:1"><label>Amount added</label>
+        <input id="m_amt" type="number" step="100" value="${i.amount!=null?i.amount:""}"
+          placeholder="5000" style="width:100%"></div>
+      <div style="flex:1"><label>Dated <span class="muted">optional</span></label>
+        <input id="m_date" type="date" value="${esc(i.dated||"")}" style="width:100%"></div>
+    </div>
+    <div><label>Why <span class="muted">optional — where the increase came from</span></label>
+      <input id="m_note" value="${esc(i.note||"")}"
+        placeholder="e.g. purchasing raised it by email, 12 Mar" style="width:100%"></div>
+    <p class="muted" style="font-size:12px;margin:0">This is <b>added to</b> the ceiling
+    (${money(p.authorised_base)} now${p.limit_override!=null?", the figure you entered"
+      :", from the order log"}), not a replacement for it. Use it when the PO is topped up and
+    nothing lands in the order log — purchasing raises it by phone or email. When the top-up
+    <i>does</i> reach the order log, it is already counted and nothing needs adding here.
+    Saved to <span class="mono">etl/blanket_pos.json</span>.</p>`,
+    () => {
+      const v=($("#m_amt").value||"").trim();
+      if(!v) throw new Error("how much is being added?");
+      return api("/api/po/money", {po_number:p.po_number, seq:(isNew?null:i.seq),
+        amount:v, dated:$("#m_date").value, note:$("#m_note").value});
+    });
+}
+
+function editPO(p, d){
+  const isNew = !p || p._new;
+  const g = p || {status:"open"};
+  dialog(isNew ? "Add a blanket PO" : `Edit ${g.po_number}`, `
+    <div class="row">
+      <div style="flex:1"><label>PO number
+        <span class="muted">— as it appears in your order log</span></label>
+        <input id="p_num" class="mono" value="${esc(g.po_number||"")}" style="width:100%"></div>
+      <div style="flex:1"><label>Status</label><select id="p_status" style="width:100%">
+        <option value="open" ${g.status!=="closed"?"selected":""}>open</option>
+        <option value="closed" ${g.status==="closed"?"selected":""}>closed</option>
+      </select></div>
+    </div>
+    <div class="row">
+      <div style="flex:1"><label>Vendor</label>
+        <input id="p_vendor" list="p_vendors" value="${esc(g.vendor||"")}" style="width:100%">
+        <datalist id="p_vendors">${(d.vendors||[]).map(v=>`<option value="${esc(v)}">`).join("")}</datalist></div>
+      <div style="flex:1"><label>Fund it draws on</label><select id="p_fund" style="width:100%">
+        <option value="">— none —</option>
+        ${(d.grants||[]).map(x=>`<option value="${esc(x.code)}" ${g.grant_code===x.code?"selected":""}>${
+          esc(x.name)} (${esc(x.code)})</option>`).join("")}
+      </select></div>
+    </div>
+    <div class="row">
+      <div style="flex:1"><label>Opened</label>
+        <input id="p_opened" type="date" value="${esc(g.opened||"")}" style="width:100%"></div>
+      <div style="flex:1"><label>Expires <span class="muted">optional</span></label>
+        <input id="p_expires" type="date" value="${esc(g.expires||"")}" style="width:100%"></div>
+    </div>
+    <div class="row">
+      <div style="flex:1"><label>Starting ceiling <span class="muted">— blank uses the order log</span></label>
+        <input id="p_limit" type="number" step="100" min="0"
+          value="${g.limit_override!=null?g.limit_override:""}"
+          placeholder="${g.authorised_from_log!=null?g.authorised_from_log:"from the top-ups"}"
+          style="width:100%">
+        ${g.added ? `<p class="muted" style="font-size:12px;margin:4px 0 0">Plus
+          <b>${money(g.added)}</b> added since, so the ceiling is <b>${money(g.authorised)}</b>.
+          Enter the <i>starting</i> figure here — the additions are kept separately and stay.</p>`:""}</div>
+      <div style="flex:1"><label>Charged so far <span class="muted">— blank estimates it</span></label>
+        <input id="p_charged" type="number" step="100" min="0"
+          value="${g.charged_override!=null?g.charged_override:""}"
+          placeholder="${g.charged_estimate!=null?g.charged_estimate:"estimated"}"
+          style="width:100%"></div>
+    </div>
+    <div><label>Notes</label><input id="p_notes" value="${esc(g.notes||"")}" style="width:100%"></div>
+    <p class="muted" style="font-size:12px;margin:0">The <b>starting ceiling</b> is normally left
+    blank: the order log already records what was put on the PO. Fill it in when the agreed amount
+    differs from what was logged. To record a top-up <i>since</i> — money the order log never saw —
+    use <b>+ Money</b> rather than raising this figure, so what was added stays visible. <b>Charged so far</b> is worth filling in whenever the vendor or your finance
+    office tells you the real number — the app can only estimate it, because the statements do not
+    carry PO numbers. Saved to <span class="mono">etl/blanket_pos.json</span>.</p>`,
+    () => {
+      const num=($("#p_num").value||"").trim();
+      if(!num) throw new Error("a PO number is required");
+      return api("/api/po", {po_number:num, prev_number:(isNew?null:g.po_number),
+        vendor:$("#p_vendor").value, grant_code:$("#p_fund").value,
+        opened:$("#p_opened").value, expires:$("#p_expires").value,
+        status:$("#p_status").value, limit:$("#p_limit").value,
+        charged:$("#p_charged").value, notes:$("#p_notes").value,
+        source: isNew ? "app" : undefined});
+    },
+    () => {
+      if(isNew) return;
+      $("#dlgFoot").insertAdjacentHTML("afterbegin",
+        `<button class="btn" id="p_del" style="margin-right:auto">Remove</button>`);
+      $("#p_del").onclick=async ev=>{ ev.preventDefault();
+        if(!confirm(`Remove ${g.po_number} from the PO list? Its order lines are untouched.`)) return;
+        try{
+          const r=await api("/api/po/remove",{po_number:g.po_number});
+          if(r?.error) throw new Error(r.error);
+          DLG.close(); toast("Saved · "+r.saved_note); await render("pos");
+        }catch(e){ reportError(e.message||e,"po-remove",e.stack); }
+      };
+    });
+}
+
 /* ---- Where to charge ---- */
 let CHG={category:"",amount:""};
 BUILD.charge = async el => {
@@ -2129,7 +2503,12 @@ BUILD.analysis = async el => {
   const q = new URLSearchParams();
   q.set("basis",AN_BASIS); q.set("grant",AN_GRANT);
   if(AN_YEAR!=null) q.set("year",AN_YEAR);
-  const d = await api("/api/analysis?"+q.toString());
+  // Core facilities used to be its own tab. The Orders sheet now carries those charges
+  // alongside everything else, so the analysis lives here, under the same grant filter.
+  const [d, cf] = await Promise.all([
+    api("/api/analysis?"+q.toString()),
+    api("/api/corefac?grant="+encodeURIComponent(AN_GRANT)).catch(()=>null),
+  ]);
   AN_YEAR = d.year; AN_GRANT = d.grant;
   const t = d.totals, pace = d.pace;
 
@@ -2234,7 +2613,9 @@ BUILD.analysis = async el => {
       ${money(s.amount)})`).join(", ")} — still counted everywhere else in the app, including the
     runway and the grant pages.`:""} Set <span class="mono">analysis_sources</span> in
     <span class="mono">etl/sources.json</span> to change what this tab counts.</p>
-  </div>`;
+  </div>
+
+  ${cf && cf.lines ? coreFacilities(cf, d) : ""}`;
 
   remember("analysis",el,root=>{
     const yr=$("#anyear",root); if(yr) yr.onchange=e=>{ AN_YEAR=+e.target.value; render("analysis"); };
@@ -2542,24 +2923,31 @@ function removeEquip(d, key){
 }
 
 /* ---- Core facilities ---- */
-BUILD.corefac = async el => {
-  const d = await api("/api/corefac");
+// Core-facility instrument charges. This was its own tab until the Orders sheet started
+// carrying core facilities in the same log as everything else; it is a section of the
+// Analysis tab now, under that tab's grant filter. Not year-filtered - all years.
+function coreFacilities(d, an){
   const rate = (d.rate||{}).per_person_month || 0;
-  const bar = (items, fmt=money) => hbars(items, {});
   const tbl = (rowsArr, cols) => `<table><thead><tr>${cols.map(c=>
       `<th${c[2]?' class="'+c[2]+'"':""}>${c[0]}</th>`).join("")}</tr></thead><tbody>
     ${rowsArr.map(r=>`<tr>${cols.map(c=>
       `<td${c[2]?' class="'+c[2]+'"':""}>${c[1](r)}</td>`).join("")}</tr>`).join("")}
     </tbody></table>`;
-  el.innerHTML=`
+  const fold = (label, inner) => `<details style="margin-top:10px"><summary style="cursor:pointer;
+    font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--ink2);
+    padding:4px 0">${label}</summary><div style="margin-top:8px">${inner}</div></details>`;
+  return `
+  <h2>Core facilities <span class="muted" style="text-transform:none;letter-spacing:0">— instrument
+    charges${d.grant&&d.grant!=="all"?` on ${esc(d.grant)}`:""}, all years</span></h2>
   <div class="warnbox i"><b>Where this comes from</b><br>
-  <span class="muted">The core-facilities tab of your Orders
-  sheet, plus any line in New Orders categorised as core facilities. It pulls straight from Google
-  when you hit <b>Re-import sheets</b>. Charges here count as real spend in ended terms, and are
-  projected at <b>${money(rate)} per person-month</b> for terms still open.</span></div>
+  <span class="muted">Every line in your Orders sheet categorised as core facilities — the
+  facilities tab and anything in New Orders that carries the category. These charges count as
+  real spend in ended terms, and are projected at <b>${money(rate)} per person-month</b> for terms
+  still open. The <b>Grant</b> filter above applies; the year filter does not, so this is the
+  whole record.</span></div>
 
-  <div class="grid tiles">
-    ${[["Total charged",money(d.total),`${d.lines} charges`],
+  <div class="grid tiles" style="margin-bottom:14px">
+    ${[["Core facility spend",money(d.total),`${d.lines} charges`],
        ["Instruments used",d.by_instrument.length,"distinct"],
        ["People",d.by_person.filter(p=>p.person!=="(unattributed)").length,"with charges"],
        ["Projection rate",money(rate),"per person-month"]]
@@ -2567,7 +2955,6 @@ BUILD.corefac = async el => {
         <div class="val" style="font-size:21px">${v}</div><div class="sub">${esc(sub)}</div></div>`).join("")}
   </div>
 
-  <h2>By instrument</h2>
   <div class="card scroll">${tbl(d.by_instrument,[
     ["Instrument",r=>`<b>${esc(r.instrument)}</b>`],
     ["Uses",r=>r.uses,"n"],
@@ -2575,47 +2962,42 @@ BUILD.corefac = async el => {
     ["Average charge",r=>money(r.avg_charge),"n"],
     ["First",r=>`<span class="mono muted">${esc(r.first_use||"—")}</span>`],
     ["Last",r=>`<span class="mono muted">${esc(r.last_use||"—")}</span>`]])}
-    <div style="margin-top:12px">${bar(d.by_instrument.map(r=>({label:r.instrument,value:r.amount,
-      extra:r.uses+" uses"})))}</div></div>
+    <div style="margin-top:12px">${hbars(d.by_instrument.map(r=>({label:r.instrument,
+      value:r.amount, extra:r.uses+" uses"})),{})}</div>
 
-  <h2>By person</h2>
-  <div class="card scroll">${tbl(d.by_person,[
-    ["Person",r=>`<b>${esc(r.person)}</b> <span class="muted">${esc(r.role||"")}</span>`],
-    ["Uses",r=>r.uses,"n"],
-    ["Total",r=>money(r.amount),"n"],
-    ["Share",r=>((r.amount/d.total)*100).toFixed(1)+"%","n"]])}
-    ${d.by_person.some(p=>p.person==="(unattributed)")?`<p class="muted" style="margin:10px 0 0;font-size:12px">
-      Unattributed charges have no recognised user in the sheet's <b>User</b> column — usually initials
-      the identity map does not cover. Fix them in <span class="mono">etl/people.json</span>.</p>`:""}</div>
+    ${fold("By person", tbl(d.by_person,[
+      ["Person",r=>`<b>${esc(r.person)}</b> <span class="muted">${esc(r.role||"")}</span>`],
+      ["Uses",r=>r.uses,"n"],
+      ["Total",r=>money(r.amount),"n"],
+      ["Share",r=>(d.total?((r.amount/d.total)*100).toFixed(1):"0")+"%","n"]])
+      + (d.by_person.some(p=>p.person==="(unattributed)")?`<p class="muted" style="margin:10px 0 0;font-size:12px">
+        Unattributed charges have no recognised user in the sheet's <b>User</b> column — usually initials
+        the identity map does not cover. Fix them in <span class="mono">etl/people.json</span>.</p>`:""))}
 
-  <h2>By term</h2>
-  <div class="card">${bar(d.by_term.map(r=>({label:r.semester+" "+r.cal_year,value:r.amount,
-    extra:r.uses+" uses"})))}</div>
+    ${fold("By term", hbars(d.by_term.map(r=>({label:r.semester+" "+r.cal_year,value:r.amount,
+      extra:r.uses+" uses"})),{}))}
 
-  <h2>By grant</h2>
-  <div class="card scroll">${tbl(d.by_grant,[
-    ["Grant",r=>`<b>${esc(r.name||r.code)}</b> <span class="mono muted">${esc(r.code)}</span>`],
-    ["Uses",r=>r.uses,"n"],
-    ["Total",r=>money(r.amount),"n"]])}</div>
+    ${d.grant==="all" ? fold("By grant", tbl(d.by_grant,[
+      ["Grant",r=>`<b>${esc(r.name||r.code)}</b> <span class="mono muted">${esc(r.code)}</span>`],
+      ["Uses",r=>r.uses,"n"],
+      ["Total",r=>money(r.amount),"n"]])) : ""}
 
-  <h2>Who uses what</h2>
-  <div class="card scroll">${tbl(d.by_instrument_person,[
-    ["Instrument",r=>esc(r.instrument)],
-    ["Person",r=>esc(r.person)],
-    ["Uses",r=>r.uses,"n"],
-    ["Total",r=>money(r.amount),"n"]])}</div>
+    ${fold("Who uses what", tbl(d.by_instrument_person,[
+      ["Instrument",r=>esc(r.instrument)],
+      ["Person",r=>esc(r.person)],
+      ["Uses",r=>r.uses,"n"],
+      ["Total",r=>money(r.amount),"n"]]))}
 
-  <h2>Every charge <span class="muted" style="text-transform:none;letter-spacing:0">${d.lines} lines</span></h2>
-  <div class="card scroll">${tbl(d.rows,[
-    ["#",r=>`<span class="mono muted">${r.order_no??""}</span>`],
-    ["Instrument",r=>esc(r.instrument)],
-    ["Person",r=>`<span class="muted">${esc(r.person)}</span>`],
-    ["Grant",r=>`<span class="mono">${esc(r.grant_code)}</span>`],
-    ["Date",r=>`<span class="mono">${esc(r.date_ordered||"—")}</span>`],
-    ["Term",r=>`<span class="muted">${esc((r.semester||"")+" "+(r.cal_year||""))}</span>`],
-    ["Amount",r=>money2(r.total),"n"]])}</div>`;
-  remember("corefac",el);
-};
+    ${fold(`Every charge (${d.lines} lines)`, tbl(d.rows,[
+      ["#",r=>`<span class="mono muted">${r.order_no??""}</span>`],
+      ["Instrument",r=>esc(r.instrument)],
+      ["Person",r=>`<span class="muted">${esc(r.person)}</span>`],
+      ["Grant",r=>`<span class="mono">${esc(r.grant_code)}</span>`],
+      ["Date",r=>`<span class="mono">${esc(r.date_ordered||"—")}</span>`],
+      ["Term",r=>`<span class="muted">${esc((r.semester||"")+" "+(r.cal_year||""))}</span>`],
+      ["Amount",r=>money2(r.total),"n"]]))}
+  </div>`;
+}
 
 /* ---- Travel & lab events ---- */
 BUILD.travel = async el => {
