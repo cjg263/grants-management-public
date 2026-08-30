@@ -169,22 +169,32 @@ label{font-size:12px;color:var(--ink2);font-weight:560;display:block;margin-bott
 .warnbox.i{border-left-color:var(--s1)}
 .warnbox.good{border-left-color:var(--good)}
 .btn.whatif-on{background:var(--warn);border-color:var(--warn);color:#3a2a00;font-weight:640}
-.scenbar{background:var(--warn);color:#3a2a00;font-size:12px;font-weight:600;padding:5px 14px;
-  display:flex;gap:10px;align-items:center;justify-content:center}
 .chip.pend{border-style:dashed;font-style:italic}
 .btn.dirty{background:var(--warn);border-color:var(--warn);color:#3a2a00;font-weight:640}
-/* The private-repository warning. Deliberately the loudest thing on the page: everything
-   else here is a number being wrong, and this one is other people's salaries being public. */
-.privbar{background:var(--crit);color:#fff;padding:9px 16px;font-size:13px;line-height:1.5;
-  display:flex;gap:10px;align-items:flex-start;flex-wrap:wrap}
-.privbar b{font-weight:700}
-.privbar .btn{background:rgba(255,255,255,.16);border-color:rgba(255,255,255,.5);color:#fff;
-  padding:2px 9px;font-size:11px;white-space:nowrap}
-.privbar .btn:hover{background:rgba(255,255,255,.28)}
-.privbar .spacer{flex:1}
-.dirtybar{background:var(--surface);border-bottom:1px solid var(--warn);color:var(--ink);
-  font-size:12px;padding:6px 14px;display:flex;gap:10px;align-items:center;justify-content:center}
-.dirtybar b{color:var(--warn-ink,#8a5a00)}
+
+/* One line under the header, carrying whatever most needs saying. It used to be three
+   stacked banners, each a block of solid colour, and they were on screen often enough to
+   stop being read. Nothing is quieter than it was in KIND - the colour still says it -
+   only in SIZE: when there is nothing to report it is a 4px rule, and when there is, it
+   is one line of text rather than a slab. Priority is crit > whatif > dirty > ok. */
+.statusline{height:4px;background:var(--s1);transition:height .12s}
+.statusline[data-state="ok"] > *{display:none}
+.statusline:not([data-state="ok"]){height:auto;background:var(--surface);
+  border-bottom:1px solid var(--ring);font-size:12px;line-height:1.45;padding:5px 14px;
+  display:flex;gap:9px;align-items:center;flex-wrap:wrap;justify-content:center}
+.statusline .btn{padding:2px 9px;font-size:11px;white-space:nowrap}
+.statusline .more{color:var(--ink2)}
+.statusline[data-state="dirty"]{border-bottom-color:var(--warn);box-shadow:inset 0 3px 0 var(--warn)}
+.statusline[data-state="dirty"] b{color:var(--warn-ink,#8a5a00)}
+.statusline[data-state="whatif"]{border-bottom-color:var(--serious);box-shadow:inset 0 3px 0 var(--serious)}
+.statusline[data-state="whatif"] b{color:var(--serious)}
+/* The private-repository warning. Still the most serious thing the app can say - every
+   other warning here is a number being wrong, and this one is other people's salaries
+   being public - so it keeps the red and the full sentence. */
+.statusline[data-state="crit"]{border-bottom-color:var(--crit);box-shadow:inset 0 3px 0 var(--crit);
+  background:color-mix(in srgb, var(--crit) 8%, var(--surface))}
+.statusline[data-state="crit"] b{color:var(--crit);font-weight:700}
+.statusline[data-state="crit"] .btn{border-color:var(--crit);color:var(--crit)}
 .pacebar{position:relative;height:9px;border-radius:4px;background:var(--grid);min-width:96px;flex:none}
 .pacebar>i{display:block;height:100%;border-radius:4px}
 .pacebar>b{position:absolute;top:-3px;width:2px;height:15px;background:var(--ink);opacity:.65}
@@ -219,9 +229,7 @@ svg{display:block;max-width:100%}
     style="white-space:nowrap">Commit and push</button>
   <button class="btn primary" id="reimport" title="pulls the Orders sheet from Google, then rebuilds">Re-import sheets</button>
 </header>
-<div id="privbar" class="privbar" hidden></div>
-<div id="scenbar" class="scenbar" hidden></div>
-<div id="dirtybar" class="dirtybar" hidden></div>
+<div id="statusline" class="statusline" data-state="ok"></div>
 <main>
   <section id="v-overview" class="on"></section>
   <section id="v-grants"></section>
@@ -2608,7 +2616,9 @@ BUILD.analysis = async el => {
     such as software or travel only ever counts against the fund that carries it.</p>
     <p class="muted" style="margin:6px 0 0;font-size:12px"><b>On this tab only</b>, spending is counted
     from ${(d.counted_sources||[]).map(s=>`<span class="mono">${esc(s)}</span>`).join(" and ")}, plus
-    logged travel.${(d.excluded_sources||[]).length?` It leaves out the
+    logged travel, plus whatever has been drawn against a declared blanket PO on the vendor tabs.
+    Raising a PO is not counted here — it is money set aside, against no budget of its own — so what
+    a PO pays for lands in this table as it is actually drawn, under its own category.${(d.excluded_sources||[]).length?` It leaves out the
     ${d.excluded_sources.map(s=>`<span class="mono">${esc(s.source)}</span> tab (${s.n} rows,
       ${money(s.amount)})`).join(", ")} — still counted everywhere else in the app, including the
     runway and the grant pages.`:""} Set <span class="mono">analysis_sources</span> in
@@ -4927,8 +4937,8 @@ $("#theme").onclick=()=>{
 let GIT = null;
 function paintGit(g){
   if(g) GIT = g;
-  const b=$("#gitsave"), bar=$("#dirtybar");
-  if(!GIT || !GIT.repo){ if(b) b.hidden=true; if(bar) bar.hidden=true; return; }
+  const b=$("#gitsave");
+  if(!GIT || !GIT.repo){ if(b) b.hidden=true; paintStatus(); return; }
   const n=GIT.dirty||0, ahead=GIT.ahead||0;
   if(b){
     b.hidden=false;
@@ -4938,15 +4948,7 @@ function paintGit(g){
             : ahead>0 ? `${ahead} commit(s) not yet pushed`
             : "everything is committed" + (GIT.last?` · ${GIT.last}`:"");
   }
-  if(bar){
-    bar.hidden = !(n>0);
-    if(n>0) bar.innerHTML = `▲ <b>${n} unsaved change${n===1?"":"s"}</b>
-      — ${GIT.files.slice(0,3).map(f=>`<span class="mono">${esc(f)}</span>`).join(", ")}${
-        GIT.files.length>3?` and ${GIT.files.length-3} more`:""}.
-      They are on disk, but not recorded in git until you
-      <button class="btn" id="dirtysave" style="padding:2px 9px;font-size:11px;white-space:nowrap">Commit and push</button>`;
-    const ds=$("#dirtysave"); if(ds) ds.onclick=doGitSave;
-  }
+  paintStatus();
 }
 async function doGitSave(){
   const b=$("#gitsave"); const was=b?b.textContent:"";
@@ -4968,17 +4970,7 @@ function paintScenario(sc){
   const on = !!(SCEN && SCEN.include_pending);
   const b = $("#whatif");
   if(b){ b.classList.toggle("whatif-on", on); b.textContent = on ? "What-if: ON" : "What-if"; }
-  const bar = $("#scenbar");
-  if(bar){
-    bar.hidden = !on;
-    bar.innerHTML = on
-      ? `▲ What-if mode — ${SCEN.pending_count||0} grant${SCEN.pending_count===1?"":"s"} you have
-         not been awarded ${SCEN.pending_count===1?"is":"are"} being counted as if funded.
-         <button class="btn" id="scenoff" style="padding:2px 9px;font-size:11px">Turn off</button>`
-      : "";
-    const off = $("#scenoff");
-    if(off) off.onclick = ()=>setScenario(false);
-  }
+  paintStatus();
 }
 async function setScenario(on){
   try{
@@ -5008,42 +5000,71 @@ $("#reimport").onclick=async ()=>{
 // This app fills up with salaries, netIDs and a sheet id that works like a password, and
 // commits them for you. In a private repository that is fine. In a public one it is other
 // people's pay. Worth saying out loud, once, until it is acknowledged.
-async function paintPrivacy(){
-  const bar = $("#privbar");
-  if(!bar) return;
-  let p;
-  try{ p = await api("/api/repo/privacy"); }catch(_){ return; }
-  if(!p.repo || !p.has_remote || !p.sensitive || p.acknowledged){ bar.hidden = true; return; }
-  bar.hidden = false;
-  bar.innerHTML = `<span>⚠ <b>This repository must be private.</b>
-    It already holds ${esc(p.holds.join(", "))}${p.remote
-      ? ` and pushes to <span class="mono">${esc(p.remote)}</span>` : ""}.
-    A public copy would publish your colleagues' salaries.</span>
-    <span class="spacer"></span>
-    ${p.host==="github"?`<button class="btn" id="privcheck">Check on GitHub</button>`:""}
-    <button class="btn" id="privack">I have checked — hide this</button>`;
+// What the line under the header says, and how loudly. One place decides, because three
+// banners each deciding for themselves is how you end up with three of them at once.
+let PRIV = null;
+function paintStatus(){
+  const el = $("#statusline");
+  if(!el) return;
+  const p = PRIV || {};
+  const privOn = !!(p.repo && p.has_remote && p.sensitive && !p.acknowledged);
+  const scenOn = !!(SCEN && SCEN.include_pending);
+  const n = (GIT && GIT.repo) ? (GIT.dirty || 0) : 0;
 
-  const c = $("#privcheck");
+  let state = "ok", html = "";
+  if(privOn){
+    state = "crit";
+    html = `<span>⚠ <b>This repository must be private.</b> It holds ${esc((p.holds||[]).join(", "))}${
+      p.remote ? ` and pushes to <span class="mono">${esc(p.remote)}</span>` : ""}.</span>
+      ${p.host==="github"?`<button class="btn" id="privcheck">Check on GitHub</button>`:""}
+      <button class="btn" id="privack">I have checked — hide this</button>`;
+  }else if(scenOn){
+    state = "whatif";
+    html = `<span><b>What-if is on</b> — ${SCEN.pending_count||0} grant${
+      SCEN.pending_count===1?"":"s"} you have not been awarded ${
+      SCEN.pending_count===1?"is":"are"} counted as funded.</span>
+      <button class="btn" id="scenoff">Turn off</button>`;
+  }else if(n > 0){
+    state = "dirty";
+    html = `<span><b>${n} unsaved change${n===1?"":"s"}</b> on disk, not yet in git.</span>
+      <button class="btn" id="dirtysave">Commit and push</button>`;
+  }
+  // Everything true at once still gets one line: the most serious of them is said in
+  // full, the others as a trailing clause, so nothing silently loses its turn.
+  const also = [];
+  if(scenOn && state !== "whatif") also.push("What-if is on");
+  if(n > 0 && state !== "dirty") also.push(`${n} unsaved change${n===1?"":"s"}`);
+  if(also.length) html += `<span class="more">· ${esc(also.join(" · "))}</span>`;
+  el.dataset.state = state;
+  el.innerHTML = html;
+
+  const off = $("#scenoff", el); if(off) off.onclick = ()=>setScenario(false);
+  const ds  = $("#dirtysave", el); if(ds) ds.onclick = doGitSave;
+  const a   = $("#privack", el);
+  if(a) a.onclick = async () => {
+    try{ await api("/api/repo/ack", {acknowledged:true});
+          PRIV = {...(PRIV||{}), acknowledged:true}; paintStatus(); }
+    catch(e){ toast("could not save that: " + (e.message||e)); }
+  };
+  const c = $("#privcheck", el);
   if(c) c.onclick = async () => {
     const was = c.textContent; c.disabled = true; c.textContent = "Asking GitHub…";
     try{
       const r = await api("/api/repo/check", {});
-      const line = document.createElement("div");
-      line.style.cssText = "flex-basis:100%;font-weight:600";
-      line.textContent = r.known
-        ? (r.public ? "✗ " : "✓ ") + r.detail
-        : "? " + r.detail;
-      bar.appendChild(line);
-      // A repository confirmed public is not something to let the user dismiss quietly.
-      if(r.known && r.public){ const a=$("#privack"); if(a) a.remove(); }
-    }catch(e){ toast("check failed: "+e.message); }
+      const line = document.createElement("span");
+      line.style.cssText = "flex-basis:100%;font-weight:600;text-align:center";
+      line.textContent = r.known ? (r.public ? "✗ " : "✓ ") + r.detail : "? " + r.detail;
+      el.appendChild(line);
+      // a repository confirmed public is not something to let anyone dismiss quietly
+      if(r.known && r.public){ const k=$("#privack", el); if(k) k.remove(); }
+    }catch(e){ toast("check failed: " + (e.message||e)); }
     finally{ c.disabled = false; c.textContent = was; }
   };
-  const a = $("#privack");
-  if(a) a.onclick = async () => {
-    try{ await api("/api/repo/ack", {acknowledged:true}); bar.hidden = true; }
-    catch(e){ toast(e.message); }
-  };
+}
+
+async function paintPrivacy(){
+  try{ PRIV = await api("/api/repo/privacy"); }catch(_){ return; }
+  paintStatus();
 }
 
 // Which Google Sheets the app pulls from. The id in a link-shared URL is effectively a

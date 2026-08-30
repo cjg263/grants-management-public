@@ -2057,10 +2057,24 @@ def api_analysis(basis="fiscal", year=None, grant="all"):
         src_sql = " AND t.source IN (%s)" % ",".join("?" for _ in only)
         src_args = list(only)
     spent = {}
-    for r in rows("""SELECT t.category cat, t.date_ordered dt, COALESCE(t.total,0) amt,
+    # Raising a blanket PO is logged as an order line, but it is not spending in a
+    # category - it is money set aside to be spent later, against no budget of its own.
+    # Left in, it stood as a `Purchase Order` row with a budget of zero and pulled the
+    # total up with it. What it pays for is counted as it is actually drawn.
+    # ...which is the second half of the same change. The draws against a blanket PO sit
+    # on the vendor tabs, because that is where the vendor itemises them, so dropping the
+    # encumbrance without picking them up would delete that spending from this tab rather
+    # than move it. They come in under their own categories - DNA synthesis, sequencing -
+    # which is where the budget for them lives. Only lines carrying a declared PO number
+    # are taken; the rest of the vendor tabs stay out, as `analysis_sources` says.
+    for r in rows(f"""SELECT t.category cat, t.date_ordered dt, COALESCE(t.total,0) amt,
                             COALESCE(g.code,'(unassigned)') code
                      FROM transactions t LEFT JOIN grants g ON g.id=t.grant_id
-                     WHERE t.ledger_role='canonical'""" + src_sql, src_args):
+                     WHERE (t.category IS NULL OR t.category <> ?)
+                       AND ( (t.ledger_role='canonical'{src_sql})
+                             OR (t.ledger_role='vendor_detail' AND t.po_number IN
+                                 (SELECT po_number FROM blanket_pos)) )""",
+                  [PO_CATEGORY] + src_args):
         yr = year_of_date(r["dt"])
         if yr is None:
             continue
